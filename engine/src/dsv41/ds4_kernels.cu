@@ -1313,6 +1313,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
             out[((size_t) t * heads + hb + h) * kFaD + dm] = o[f][i] / dv;
         }
 }
+#include "ds4_attn_mfma.inc"
 #endif   // STRATA_USE_HIP
 
 // the ring's rows are kKvFp8: E4M3 codes, a UE8M0 scale per 32 (decoded: exactly the BF16 values they were made from)
@@ -2114,6 +2115,20 @@ bool device_is_gfx12() {
     }
     return c == 2;
 }
+bool device_is_gfx90a() {
+    static std::atomic<int> cache[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load();
+    if (c == 0) {
+        cudaDeviceProp prop{};
+        const bool yes = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx90a", 6) == 0;
+        c = yes ? 2 : 1;
+        cache[dev].store(c);
+    }
+    return c == 2;
+}
 bool device_is_gfx1100() {
     static std::atomic<int> cache[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -2155,7 +2170,7 @@ bool fast_attn_enabled() {
 #if defined(_WIN32)
     return strata::ds4::fast_attn_default(env, device_is_gfx12(), device_is_gfx1151win(), strata::ds4::defaults_026(), device_is_gfx1100());
 #else
-    return strata::ds4::fast_attn_default(env, device_is_gfx12(), false, strata::ds4::defaults_026(), device_is_gfx1100());
+    return strata::ds4::fast_attn_default(env, device_is_gfx12(), false, strata::ds4::defaults_026(), device_is_gfx1100(), device_is_gfx90a());
 #endif
 #else
     return strata::ds4::fast_attn_default(env, false, false, strata::ds4::defaults_026());
@@ -2572,7 +2587,13 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     // DS4_FAST_ATTN=1: the chunked prompt's matrix-core path (16 heads a block, a 16-key tile).  The decode and the
     // verify windows keep the scalar kernels: one query's heads are not the matrix's rows there.
 #if defined(STRATA_USE_HIP)
-    if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
+    if (device_is_gfx90a()) {   // (64-lane waves: its own kernel; a heads_per_block asks for the scalar one)
+        if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kMaHeads == 0 && heads_per_block == 0) {
+            strata_ds4_launch(sparse_attn_mfma_kernel, dim3(heads / kMaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
+                                                                                  a, sink, heads, scale, out);
+            return;
+        }
+    } else if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
         strata_ds4_launch(sparse_attn_wmma_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
                                                                               a, sink, heads, scale, out);
         return;

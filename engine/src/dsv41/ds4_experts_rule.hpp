@@ -210,9 +210,9 @@ inline bool copy_hugetlb_default(int env, double pool_free_bytes, double copy_by
 // DS4_FAST_ATTN (the chunked prompt's attention on the matrix cores): env -1 unset, else 0 / 1; 0.2.6: opt-in; 0.2.7: on for
 // gfx1200 / gfx1201, gfx1151 on Windows (+43.6% on 32K prompt), and gfx1100 (RX 7900 XT, measured +28.0% on 8K prompt
 // 415.8 -> 532.3 tok/s and +12.5% on 4K prompt 246.9 -> 277.7 tok/s with identical greedy first token).
-inline bool fast_attn_default(int env, bool gfx12, bool gfx1151win = false, bool v026 = false, bool gfx1100 = false) {
+inline bool fast_attn_default(int env, bool gfx12, bool gfx1151win = false, bool v026 = false, bool gfx1100 = false, bool gfx90a = false) {
     if (env >= 0) return env != 0;
-    return !v026 && (gfx12 || gfx1151win || gfx1100);
+    return !v026 && (gfx12 || gfx1151win || gfx1100 || gfx90a);
 }
 
 // The drafter's cumulative confidence cut (STRATA_DS4_DSPARK_CUM, a request's dspark_cum): the variable when set; 0.2.6: 0; 0.2.7: 0.5 on gfx1200 / gfx1201.
