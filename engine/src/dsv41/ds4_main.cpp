@@ -411,12 +411,14 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             const double rt1 = rt_now();
             const unsigned long long rs1 = rt_seq();
             if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
-            g_rt.verify += rt_now() - rt1;
+            const double rt2 = rt_now();
+            g_rt.verify += rt2 - rt1;
             g_rt.verify_d += rt_seq() - rs1;
             ++g_rt.spec_rounds;
-            if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences
+            if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences, the times
                 std::fprintf(g_round_log, "%s\t%d\t%d", g_round_tag.c_str(), keep, acc);
                 for (int i = 0; i < keep; ++i) std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
+                std::fprintf(g_round_log, "\tms %.3f %.3f", rt1 - rt0, rt2 - rt1);   // the drafter's, the verification's
                 std::fprintf(g_round_log, "\n");
             }
             counter += (unsigned long long) acc + 1;
