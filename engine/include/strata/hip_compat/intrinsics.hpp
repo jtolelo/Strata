@@ -11,6 +11,19 @@
 
 namespace strata::hip_compat {
 
+// CDNA2 (gfx90a: MI210 / MI250) runs 64-lane wavefronts only.  A CUDA warp is then a logical 32-lane half of the
+// wavefront: the shuffles below already pass width 32, and every ballot is the mask of the caller's own half.
+#if defined(__gfx90a__)
+#define STRATA_HIP_WAVE64 1
+#endif
+__device__ __forceinline__ uint32_t warp_ballot(int predicate) {
+#if defined(STRATA_HIP_WAVE64)
+    return static_cast<uint32_t>(static_cast<uint64_t>(__ballot(predicate)) >> (__lane_id() & 32u));
+#else
+    return static_cast<uint32_t>(__ballot(predicate));
+#endif
+}
+
 __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {
     const unsigned value = (word >> (lane * 8)) & 0xffu;
     return value < 0x80u ? static_cast<int>(value) : static_cast<int>(value) - 0x100;
@@ -25,7 +38,8 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
     // portable path for other HIP compilers/targets.
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
+#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx90a__)) && \
+    __has_builtin(__builtin_amdgcn_sdot4)
     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
     // signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
@@ -98,7 +112,7 @@ __device__ __forceinline__ void require_full_wave_mask(uint32_t mask) {
 
 // Older HIP has no __syncwarp. A wave barrier alone does not order memory.
 // Release/acquire fences cover the shared-memory exchange used by attention.
-#if HIP_VERSION_MAJOR < 7
+#if HIP_VERSION_MAJOR < 7 || defined(STRATA_HIP_WAVE64)
 __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
     require_full_wave_mask(mask);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
@@ -133,12 +147,12 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane, 
 
 __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
-    return static_cast<unsigned>(__ballot(predicate));
+    return warp_ballot(predicate);
 }
 
 __device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
-    return __any(predicate);
+    return warp_ballot(predicate) != 0u;
 }
 
 // Exact wave32 emulation of CUDA's __match_any_sync(0xffffffffu, value).
@@ -152,14 +166,14 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
 #pragma unroll
         for (int b = 0; b < 9; ++b) {
             const unsigned bit = (u >> b) & 1u;
-            const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+            const unsigned bal = warp_ballot(static_cast<int>(bit));
             m &= bit ? bal : ~bal;
         }
         return m;
     }
     for (int b = 0; b < 32; ++b) {
         const unsigned bit = (u >> b) & 1u;
-        const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+        const unsigned bal = warp_ballot(static_cast<int>(bit));
         m &= bit ? bal : ~bal;
     }
     return m;
@@ -179,7 +193,7 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
 #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
 #define __any_sync(mask, predicate) (::strata::hip_compat::any_sync((mask), (predicate)))
 #define __match_any_sync(mask, value) (::strata::hip_compat::match_any_sync((mask), (value)))
-#if HIP_VERSION_MAJOR < 7
+#if HIP_VERSION_MAJOR < 7 || defined(STRATA_HIP_WAVE64)
 #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
 #endif
 // AMD's sleep instruction accepts only 0..15; the synchronization loops use it as a
