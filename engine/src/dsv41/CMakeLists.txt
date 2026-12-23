@@ -373,6 +373,14 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     if(STRATA_ENABLE_HIP)
       set(_dsv41_q10_gpu_test_name ds4_q10_hip_test)
     endif()
+    if(STRATA_ENABLE_HIP AND EXISTS "${_dsv41_tests_dir}/ds4_mfma_hip_test.cu")   # the matrix-core tiles against the scalar ones
+      add_executable(ds4_mfma_hip_test "${_dsv41_tests_dir}/ds4_mfma_hip_test.cu" "${CMAKE_CURRENT_SOURCE_DIR}/ds4_iq.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ds4_gguf.cu" "${CMAKE_CURRENT_SOURCE_DIR}/ds4_kernels.cu")
+      set_source_files_properties("${_dsv41_tests_dir}/ds4_mfma_hip_test.cu" PROPERTIES LANGUAGE HIP)
+      target_include_directories(ds4_mfma_hip_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${_dsv41_engine_root}/include")
+      target_compile_options(ds4_mfma_hip_test PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${_dsv41_hip_extra_hdr}>")
+      target_link_libraries(ds4_mfma_hip_test PRIVATE strata_dsv41_host ${_dsv41_hip_extra_libs} ${_dsv41_gpu_runtime} ${_dsv41_gpu_blas} Threads::Threads)
+    endif()
     add_executable(${_dsv41_q10_gpu_test_name}
       "${_dsv41_tests_dir}/ds4_q10_cuda_test.cu"
       "${CMAKE_CURRENT_SOURCE_DIR}/ds4_iq.cu"

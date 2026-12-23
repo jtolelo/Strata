@@ -233,9 +233,10 @@ __global__ void __launch_bounds__(256) set_kernel(const SetArgs a, int dbg) {
 }
 
 #include "ds4_iq_hip_r.inc"
+#include "ds4_iq_hip_m.inc"
 
 // Strict per-architecture classification: RDNA4 (gfx120x) != RDNA3.5 (gfx115x) != RDNA3 (gfx110x) != RDNA2 (gfx103x).
-enum class HipArch : int { Unknown = 0, Other = 1, Rdna2 = 2, Rdna3 = 3, Rdna35 = 4, Rdna4 = 5 };
+enum class HipArch : int { Unknown = 0, Other = 1, Rdna2 = 2, Rdna3 = 3, Rdna35 = 4, Rdna4 = 5, Cdna2 = 6 };
 
 inline HipArch device_arch() {
     static std::atomic<int> cache[16];
@@ -256,6 +257,8 @@ inline HipArch device_arch() {
                 a = HipArch::Rdna3;
             else if (std::strncmp(n, "gfx103", 6) == 0)
                 a = HipArch::Rdna2;
+            else if (std::strncmp(n, "gfx90a", 6) == 0)
+                a = HipArch::Cdna2;
         }
         v = (int) a;
         cache[dev].store(v, std::memory_order_relaxed);
@@ -265,7 +268,8 @@ inline HipArch device_arch() {
 
 inline bool ok_device() {   // per-arch WMMA enable: RDNA4, RDNA3.5, RDNA3 ON by default; RDNA2 always OFF (no WMMA)
     const HipArch arch = device_arch();
-    const bool wmma_capable = (arch == HipArch::Rdna4 || arch == HipArch::Rdna35 || arch == HipArch::Rdna3);
+    const bool wmma_capable = (arch == HipArch::Rdna4 || arch == HipArch::Rdna35 || arch == HipArch::Rdna3 ||
+                               arch == HipArch::Cdna2);   // (Cdna2: v_mfma, ds4_iq_hip_m.inc)
     if (!wmma_capable) return false;
     if (const int f = force_mode().load(std::memory_order_relaxed); f >= 0) {
         return f != 0;
@@ -280,6 +284,7 @@ inline bool ok_device() {   // per-arch WMMA enable: RDNA4, RDNA3.5, RDNA3 ON by
     if (arch == HipArch::Rdna4) return true;    // gfx1200 / gfx1201: v_wmma_f32_16x16x16_f16_w32_gfx12
     if (arch == HipArch::Rdna35) return true;   // gfx1150 / gfx1151 / gfx1152 (Strix Halo / Point): register-weights WMMA
     if (arch == HipArch::Rdna3) return true;    // gfx1100 / gfx1101 / gfx1102 / gfx1103 (RX 7900 XT): register-weights WMMA
+    if (arch == HipArch::Cdna2) return true;    // gfx90a (MI210 / MI250): v_mfma_f32_32x32x8_f16 on 64-lane waves
     return false;
 }
 inline bool is_g11() {
@@ -306,6 +311,7 @@ inline bool launch(const SetArgs& a, cudaStream_t s) {
         const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
         if (K % 256 != 0 || N % 64 != 0 || a.ldx % 8 != 0 || a.ldo % 2 != 0) return false;
         if (((uintptr_t) (GU ? (const void*) a.xf : (const void*) a.xh) & 15) != 0) return false;
+        if (device_arch() == HipArch::Cdna2) return launch_m<T, GU>(a, s);
         static const int var = std::getenv("STRATA_DS4_HIPK") ? std::atoi(std::getenv("STRATA_DS4_HIPK")) : 0;
         if (is_g11() && var == 2) return false;   // (the shared-memory weights kernel is gfx12 only)
         if (var != 2) {   // 2: the shared-memory weights kernel
