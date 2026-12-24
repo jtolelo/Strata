@@ -66,6 +66,7 @@ struct Args {
     int tg = 0, td = 0;      // gate / up's type, down's
 };
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
+void lean_force(int on);   // DS4_IQ_LEAN's switch, for the tests (< 0: the environment's again)
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s);

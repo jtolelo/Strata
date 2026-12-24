@@ -653,6 +653,106 @@ __device__ __forceinline__ bool group(const Args& a, int grp, const uint8_t*& bl
     return true;
 }
 
+// ---------------------------------------------------------------- the token kernels' lean form (HIP; DS4_IQ_LEAN)
+// The same integers in fewer instructions (on gfx90a the token kernels keep the vector ALU 70 - 86% busy and the memory idle):
+// - IQ1_S / IQ1_M: a weight is 8 n - 7, or 8 n - 9 with a negative delta (n: the grid's nibble).  The dots take n itself and the
+//   constant part comes off once, times the sum of the activations.
+// - IQ2_XXS: the 7 sign bits' 8 byte masks from a 1 KiB table the block makes, after the grid's own.
+// Every value is an exact int32 before its one conversion to F32, so the results are the same bits.
+#if defined(STRATA_USE_HIP)
+template <int T> constexpr bool kLean = T == kIQ1_S || T == kIQ1_M || T == kIQ2_XXS;
+#else
+template <int T> constexpr bool kLean = false;
+#endif
+template <int T, bool L> constexpr int kLeanWords = L && T == kIQ2_XXS ? Ty<T>::TAB + 256 : kTabWords<T>;
+struct Lean {
+    int q[8], k[4];   // the codes; IQ1: what each group of 8 (IQ1_S: all 32) adds a unit of its activations' sum
+    float d;
+    int s0, s1;
+};
+template <int T>
+__device__ __forceinline__ void load_lean(uint32_t* tab) {
+    load_tab<T>(tab);
+    if constexpr (T == kIQ2_XXS) {
+        if (threadIdx.x < 128) {
+            const uint32_t v = ksigns8(threadIdx.x);
+            tab[512 + 2 * threadIdx.x] = (((v & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+            tab[513 + 2 * threadIdx.x] = (((v >> 4) * 0x00204081u) & 0x01010101u) * 255u;
+        }
+    }
+}
+template <int T>
+__device__ __forceinline__ void decode_lean(const uint8_t* __restrict__ b, int ib, const uint32_t* tab, Lean& s) {
+    if constexpr (T == kIQ1_S) {
+        const uint32_t qs = ld2(b + 2 + 4 * ib), qh = ((const uint16_t*) (b + 34))[ib];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g = tab[((qs >> (8 * l)) & 255u) | (((qh >> (3 * l)) & 7u) << 8)];
+            s.q[2 * l] = (int) (g & 0x0F0F0F0Fu);
+            s.q[2 * l + 1] = (int) ((g >> 4) & 0x0F0F0F0Fu);
+        }
+        s.k[0] = -7 - 2 * (int) (qh >> 15);
+        s.s0 = s.s1 = 2 * (int) ((qh >> 12) & 7u) + 1;
+        s.d = h2f(b) * 0.125f;
+    } else if constexpr (T == kIQ1_M) {
+        const uint32_t qs = ld2(b + 4 * ib), qh = ((const uint16_t*) (b + 32))[ib];   // (a nibble a group: 3 index bits, the delta's sign)
+        const uint32_t w0 = ld2(b + 48), w1 = ld2(b + 52), sc = ((ib & 4) ? w1 : w0) >> (8 * (ib & 2));
+        const int sh = 6 * (ib & 1);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g = tab[((qs >> (8 * l)) & 255u) | (((qh >> (4 * l)) & 7u) << 8)];
+            s.q[2 * l] = (int) (g & 0x0F0F0F0Fu);
+            s.q[2 * l + 1] = (int) ((g >> 4) & 0x0F0F0F0Fu);
+            s.k[l] = -7 - 2 * (int) ((qh >> (4 * l + 3)) & 1u);
+        }
+        s.s0 = 2 * (int) ((sc >> sh) & 7u) + 1;
+        s.s1 = 2 * (int) ((sc >> (sh + 3)) & 7u) + 1;
+        const uint32_t d16 = ((w0 >> 12) & 0xfu) | ((w0 >> 24) & 0xf0u) | ((w1 >> 4) & 0xf00u) | ((w1 >> 16) & 0xf000u);
+        s.d = __half2float(__ushort_as_half((uint16_t) d16)) * 0.125f;
+    } else {
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t a0 = ld2(q), a1 = ld2(q + 4);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 g = ((const uint2*) tab)[(a0 >> (8 * l)) & 255u];
+            const uint2 m = ((const uint2*) (tab + 512))[(a1 >> (7 * l)) & 127u];
+            s.q[2 * l] = (int) ((g.x ^ m.x) + (m.x & 0x01010101u));   // (sgn4: every grid byte nonzero, no carry)
+            s.q[2 * l + 1] = (int) ((g.y ^ m.y) + (m.y & 0x01010101u));
+        }
+        s.s0 = s.s1 = 2 * (int) (a1 >> 28) + 1;
+        s.d = h2f(b) * 0.125f;
+    }
+}
+// the activations' sums decode_lean's k go with (IQ1_S: all 32; IQ1_M: 8 a group)
+template <int T>
+__device__ __forceinline__ void lean_sums(const int4& xa, const int4& xb, int* p) {
+    constexpr int kOnes = 0x01010101;
+    if constexpr (T == kIQ1_M) {
+        p[0] = __dp4a(kOnes, xa.y, __dp4a(kOnes, xa.x, 0));
+        p[1] = __dp4a(kOnes, xa.w, __dp4a(kOnes, xa.z, 0));
+        p[2] = __dp4a(kOnes, xb.y, __dp4a(kOnes, xb.x, 0));
+        p[3] = __dp4a(kOnes, xb.w, __dp4a(kOnes, xb.z, 0));
+    } else if constexpr (T == kIQ1_S) {
+        const int a = __dp4a(kOnes, xa.w, __dp4a(kOnes, xa.z, __dp4a(kOnes, xa.y, __dp4a(kOnes, xa.x, 0))));
+        p[0] = __dp4a(kOnes, xb.w, __dp4a(kOnes, xb.z, __dp4a(kOnes, xb.y, __dp4a(kOnes, xb.x, a))));
+    }
+}
+// (every factor fits 24 bits: 32 products of at most 15 x 128)
+template <int T>
+__device__ __forceinline__ float lean_dot(const Lean& s, const int4& xa, const int4& xb, const int* p) {
+    int lo = __dp4a(s.q[3], xa.w, __dp4a(s.q[2], xa.z, __dp4a(s.q[1], xa.y, __dp4a(s.q[0], xa.x, 0))));
+    int hi = __dp4a(s.q[7], xb.w, __dp4a(s.q[6], xb.z, __dp4a(s.q[5], xb.y, __dp4a(s.q[4], xb.x, T == kIQ1_M ? 0 : lo))));
+    if constexpr (T == kIQ1_M) {
+        lo = 8 * lo + __mul24(s.k[0], p[0]) + __mul24(s.k[1], p[1]);
+        hi = 8 * hi + __mul24(s.k[2], p[2]) + __mul24(s.k[3], p[3]);
+        return __fmul_rn(s.d, (float) (__mul24(s.s0, lo) + __mul24(s.s1, hi)));
+    } else if constexpr (T == kIQ1_S) {
+        return __fmul_rn(s.d, (float) __mul24(s.s0, 8 * hi + __mul24(s.k[0], p[0])));
+    } else {
+        return __fmul_rn(s.d, (float) __mul24(s.s0, hi));
+    }
+}
+
 // ---------------------------------------------------------------- token / window experts
 // RW rows a warp, 32 / RW lanes a row (a lane a sub-block a step), their sums over those lanes
 template <int RW>
@@ -665,12 +765,12 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
-template <int T, int NE, int RW = kGuRW>
+template <int T, int NE, int RW = kGuRW, bool L = false>   // L: the lean form
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    __shared__ __align__(16) uint32_t tab[kLeanWords<T, L>];
     __shared__ int es[NE], xr[NE];
     bool loaded = false;   // (the codebook once a block, when its first live item comes: a block of empty groups leaves at once)
     const int lane32 = threadIdx.x & 31;
@@ -682,7 +782,11 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) {
+        if constexpr (L) load_lean<T>(tab);
+        else load_tab_fast<T>(tab);
+        loaded = true;
+    }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -703,17 +807,29 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             // a lane's sub-blocks: kb = lane + LPR j = 8 blk + ib with ib fixed (the 32-value types: blk = kb)
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
-                Sub sg, su;
-                decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
-                decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                std::conditional_t<L, Lean, Sub> sg, su;
+                if constexpr (L) {
+                    decode_lean<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
+                    decode_lean<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                } else {
+                    decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
+                    decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                }
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
                         const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
                         const int4 xa = xp[0], xb = xp[1];
                         const float dx = a.xd[(size_t) xr[i] * nsb + kb];
-                        ag[i] = fmaf(dx, sub_dot<T>(sg, xa, xb), ag[i]);
-                        au[i] = fmaf(dx, sub_dot<T>(su, xa, xb), au[i]);
+                        if constexpr (L) {
+                            int p[4];
+                            lean_sums<T>(xa, xb, p);
+                            ag[i] = fmaf(dx, lean_dot<T>(sg, xa, xb, p), ag[i]);
+                            au[i] = fmaf(dx, lean_dot<T>(su, xa, xb, p), au[i]);
+                        } else {
+                            ag[i] = fmaf(dx, sub_dot<T>(sg, xa, xb), ag[i]);
+                            au[i] = fmaf(dx, sub_dot<T>(su, xa, xb), au[i]);
+                        }
                     }
             }
 #pragma unroll
@@ -728,12 +844,12 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 }
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
-template <int T, int NE, int RW = kDnRW>
+template <int T, int NE, int RW = kDnRW, bool L = false>   // L: the lean form
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    __shared__ __align__(16) uint32_t tab[kLeanWords<T, L>];
     __shared__ int es[NE];
     bool loaded = false;
     const int lane32 = threadIdx.x & 31;
@@ -744,7 +860,11 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) {
+        if constexpr (L) load_lean<T>(tab);
+        else load_tab_fast<T>(tab);
+        loaded = true;
+    }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -759,14 +879,22 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
             for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
-                Sub sd;
-                decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                std::conditional_t<L, Lean, Sub> sd;
+                if constexpr (L) decode_lean<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                else decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
                         const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
                         const int4 ha = hp[0], hb = hp[1];
-                        ad[i] = fmaf(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb), ad[i]);
+                        const float dh = a.hd[(size_t) es[i] * nsb + kb];
+                        if constexpr (L) {
+                            int p[4];
+                            lean_sums<T>(ha, hb, p);
+                            ad[i] = fmaf(dh, lean_dot<T>(sd, ha, hb, p), ad[i]);
+                        } else {
+                            ad[i] = fmaf(dh, sub_dot<T>(sd, ha, hb), ad[i]);
+                        }
                     }
             }
 #pragma unroll
@@ -1433,9 +1561,26 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
 // they share all the blocks, and a block loads its codebook once.  HIP: a block an item (the full grid).
 template <int T>
 inline int items_grid(int items, int resident) { return std::max(1, std::min(items, resident)); }
+bool lean_default();   // (below ds4_iq_hip.inc: gfx90a)
+// DS4_IQ_LEAN: 1 the lean form, 0 not; default on gfx90a, where it was measured
+std::atomic<int> lean_mode{-1};
+bool lean_on() {
+    int v = lean_mode.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("DS4_IQ_LEAN");
+        v = e != nullptr ? std::atoi(e) != 0 : lean_default();
+        lean_mode.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 template <int T, int NE>
 void launch_gu(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_ff / (kWarps * kGuRW);
+    if constexpr (kLean<T>)
+        if (lean_on()) {
+            strata_ds4_launch((gate_up_kernel<T, NE, kGuRW, true>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+            return;
+        }
     if constexpr (kPersist<T>)
         strata_ds4_launch(gate_up_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW>>()), kThreads, 0, s, a, groups);
     else
@@ -1444,6 +1589,11 @@ void launch_gu(const Args& a, int groups, cudaStream_t s) {
 template <int T, int NE>
 void launch_dn(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_embd / (kWarps * kDnRW);
+    if constexpr (kLean<T>)
+        if (lean_on()) {
+            strata_ds4_launch((down_kernel<T, NE, kDnRW, true>), dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+            return;
+        }
     if constexpr (kPersist<T>)
         strata_ds4_launch(down_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW>>()), kThreads, 0, s, a, groups);
     else
@@ -1464,6 +1614,13 @@ void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
     else launch_dn<T, 16>(a, groups, s);
 }
 #include "ds4_iq_hip.inc"
+bool lean_default() {
+#if defined(STRATA_USE_HIP)
+    return hipk::device_arch() == hipk::HipArch::Cdna2;
+#else
+    return false;
+#endif
+}
 template <int T, bool GU>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
@@ -2091,6 +2248,7 @@ const char* name(int t) {
     }
 }
 
+void lean_force(int on) { lean_mode.store(on, std::memory_order_relaxed); }
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 #if defined(STRATA_METAL)
     // gate_up_kernel on the Metal dispatch (the prompt / window path's expert GEMM); the launch below is the fallback

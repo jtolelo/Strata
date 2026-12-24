@@ -374,7 +374,7 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
       set(_dsv41_q10_gpu_test_name ds4_q10_hip_test)
     endif()
     if(STRATA_ENABLE_HIP)   # the matrix-core prompt kernels against the scalar ones: the expert tiles, the attention
-      foreach(_dsv41_mc ds4_mfma_hip_test ds4_attn_mfma_hip_test)
+      foreach(_dsv41_mc ds4_mfma_hip_test ds4_attn_mfma_hip_test ds4_token_hip_test)
         if(EXISTS "${_dsv41_tests_dir}/${_dsv41_mc}.cu")
           add_executable(${_dsv41_mc} "${_dsv41_tests_dir}/${_dsv41_mc}.cu" "${CMAKE_CURRENT_SOURCE_DIR}/ds4_iq.cu"
             "${CMAKE_CURRENT_SOURCE_DIR}/ds4_gguf.cu" "${CMAKE_CURRENT_SOURCE_DIR}/ds4_kernels.cu")
