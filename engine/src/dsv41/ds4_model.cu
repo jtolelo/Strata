@@ -1803,7 +1803,29 @@ struct Model::Impl {
     std::vector<ProfMark> prof_marks;
     std::vector<std::vector<cudaEvent_t>> prof_pool;   // CUDA events belong to the device that created them
     bool prof_failed = false;
-    bool prof_window = false;   // (decode windows only: T == 1)
+    bool prof_window = false;   // (decode windows only: T == 1; DS4_PROF_WIN: every window, the stages by its size at exit)
+    const bool prof_win_on = std::getenv("DS4_PROF_WIN") != nullptr;
+    int prof_T = 1;
+    // the decode's stages with the attention's own ones: 0..5 as Stats::prof_ms (1: the output projections and hc_post),
+    // 6 Engram, 7 mHC + first projections, 8 q_b + rope, 9 compressor + indexer, 10 sparse attention
+    struct WinProf {
+        double ms[17][16] = {};
+        long n[17] = {};
+        ~WinProf() {
+            static const char* nm[11] = {"between layers", "output projections", "routing + shared", "experts gate/up", "CPU lane wait",
+                                         "down + post", "Engram", "mHC + projections", "q_b + rope", "compressor + indexer", "sparse attention"};
+            for (int t = 1; t <= 16; ++t) {
+                if (n[t] == 0) continue;
+                double sum = 0;
+                for (double v : ms[t]) sum += v;
+                std::fprintf(stderr, "ds4 winprof T=%d (%ld windows) %.2f ms:", t, n[t], sum / (double) n[t]);
+                for (int i = 0; i < 11; ++i) std::fprintf(stderr, " %s %.2f%s", nm[i], ms[t][i] / (double) n[t], i < 10 ? "," : "\n");
+            }
+        }
+    } win_prof;
+    void prof_fine(const Dev& d, int stage) {
+        if (prof_window && !prof_chunk && !prof_sync_on) prof_mark(d, stage);
+    }
     const bool prof_sync_on = std::getenv("DS4_PROF_SYNC") != nullptr;
     double prof_sync_t = 0;     // DS4_PROF_SYNC: the host clock at the last mark
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
@@ -1949,11 +1971,19 @@ struct Model::Impl {
         }
         if (sample_ok) {
             double* total = chunk_sample ? cprof_ms : st.prof_ms;
-            const int stages = chunk_sample ? 16 : 6;
-            for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
+            if (chunk_sample) {
+                for (int i = 0; i < 16; ++i) total[i] += sample_ms[i];
+            } else {
+                if (prof_T == 1)
+                    for (int i = 0; i < 16; ++i) total[i < 6 ? i : 1] += sample_ms[i];
+                if (prof_win_on && prof_T <= 16) {
+                    for (int i = 0; i < 16; ++i) win_prof.ms[prof_T][i] += sample_ms[i];
+                    ++win_prof.n[prof_T];
+                }
+            }
             for (const ProfMark& m : prof_marks) prof_pool[(size_t) m.dev].push_back(m.ev);
             prof_marks.clear();
-            if (!chunk_sample) ++st.prof_tokens;
+            if (!chunk_sample && prof_T == 1) ++st.prof_tokens;
             return;
         }
         prof_failed = true;
@@ -13972,7 +14002,8 @@ struct Model::Impl {
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
-        prof_window = prof_on && T == 1;
+        prof_window = prof_on && (T == 1 || (prof_win_on && !prof_sync_on));
+        prof_T = T;
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
@@ -13989,6 +14020,7 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
         prof_collect();
+        prof_window = false;   // (the drafter's layers are not this window's)
         pos += T;
         st.tokens += T;
         cache_tick(T);
@@ -14422,6 +14454,7 @@ struct Model::Impl {
             ckv_fmt = kKvBf16;
             iota_rows(topk_r, T, T, (int) topk_stride(), s);
         }
+        prof_fine(d, 9);
         if (NHL > 0) {
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
@@ -14436,6 +14469,7 @@ struct Model::Impl {
             finish(o_r, T * NHL, HD, HD, fo, s);
             dump_sub(d, "o_fin", l.il, p0, T, o_r, (size_t) T * HQ * 4);
         }
+        prof_fine(d, 10);
         return true;
     }
     // a multi step's new compressed rows (each row's own conversation's, a group its position completed) to the other
@@ -14605,6 +14639,7 @@ struct Model::Impl {
             dump_sub(d, "eg_h", l.il, p0, T, d.h, (size_t) T * H * D * 4);
             if (ds4_dbg("DS4_DBG_EG")) dbg_nf("h_after_gate", l.il, d.h, (size_t) T * H * D);
         }
+        prof_fine(d, 6);
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
         // attention
@@ -14638,6 +14673,7 @@ struct Model::Impl {
         fq.eps = g.eps;
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
         dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
+        prof_fine(d, 7);
         if (NHL > 0) {
             if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
             Finish fr;
@@ -14653,6 +14689,7 @@ struct Model::Impl {
                 }
         }
         if (NHL > 0) dump_sub(d, "q", l.il, p0, T, d.q, (size_t) T * HQ * 4);
+        prof_fine(d, 8);
         if (wp.nrow == 0) {
             if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
         } else {   // (--parallel: each row its own conversation's attention, then its new rows to the other groups -
