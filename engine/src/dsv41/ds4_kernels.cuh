@@ -128,6 +128,7 @@ struct Rows {
     long long p0 = 0;
 };
 
+void small_lean_force(int on);   // DS4_SMALL_LEAN's switch (HIP), for the tests (< 0: the environment's again)
 /// The indexer's scores, row t: out[t][i] = sum_h relu(q[t][h] . k[p]) w[t][h] for i < n (the widest query's), p = i, or
 /// with candidates p = cand[t][i / blk] * blk + i % blk for i < lim.k[t] * blk; positions >= lim.n[t] (or past the
 /// query's candidates) -> -inf.  q rows heads * hd apart, w rows 64, cand rows cand_stride, out rows out_stride; the keys

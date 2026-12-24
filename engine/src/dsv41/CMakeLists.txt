@@ -384,6 +384,13 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
           target_link_libraries(${_dsv41_mc} PRIVATE strata_dsv41_host ${_dsv41_hip_extra_libs} ${_dsv41_gpu_runtime} ${_dsv41_gpu_blas} Threads::Threads)
         endif()
       endforeach()
+      if(EXISTS "${_dsv41_tests_dir}/ds4_small_hip_test.cu")   # (ds4_kernels.cu alone: quick to build)
+        add_executable(ds4_small_hip_test "${_dsv41_tests_dir}/ds4_small_hip_test.cu" "${CMAKE_CURRENT_SOURCE_DIR}/ds4_kernels.cu")
+        set_source_files_properties("${_dsv41_tests_dir}/ds4_small_hip_test.cu" PROPERTIES LANGUAGE HIP)
+        target_include_directories(ds4_small_hip_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${_dsv41_engine_root}/include")
+        target_compile_options(ds4_small_hip_test PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${_dsv41_hip_extra_hdr}>")
+        target_link_libraries(ds4_small_hip_test PRIVATE strata_dsv41_host ${_dsv41_hip_extra_libs} ${_dsv41_gpu_runtime} ${_dsv41_gpu_blas} Threads::Threads)
+      endif()
     endif()
     add_executable(${_dsv41_q10_gpu_test_name}
       "${_dsv41_tests_dir}/ds4_q10_cuda_test.cu"

@@ -1731,6 +1731,9 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
     }
 }
 
+#if defined(STRATA_USE_HIP)
+#include "ds4_small_hip.inc"
+#endif
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1) {
     __threadfence_system();
     req->na[0] = na0;
@@ -2129,6 +2132,16 @@ bool device_is_gfx90a() {
     }
     return c == 2;
 }
+std::atomic<int> g_small_lean{-1};
+static bool small_lean(int which) {   // DS4_SMALL_LEAN: ds4_small_hip.inc's kernels, a bit each (1 indexer, 2 mix, 4 pre-norm; gfx90a alone)
+    int v = g_small_lean.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("DS4_SMALL_LEAN");
+        v = device_is_gfx90a() ? (e != nullptr ? std::atoi(e) : 7) : 0;
+        g_small_lean.store(v, std::memory_order_relaxed);
+    }
+    return (v & which) != 0;
+}
 bool device_is_gfx1100() {
     static std::atomic<int> cache[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -2335,6 +2348,13 @@ void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float 
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
                   float* comb, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (small_lean(2) && hcdim % (kMixChunk * 1024) == 0) {
+        strata_ds4_launch(hc_mix_split_lean_kernel, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes, cnt, scale, base, hc, iters,
+                                                                    hc_eps, pre, post, comb);
+        return;
+    }
+#endif
     strata_ds4_launch(hc_mix_split_kernel, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes, cnt, scale, base, hc, iters, hc_eps, pre,
                                                             post, comb);
 }
@@ -2362,6 +2382,12 @@ void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int 
                  cudaStream_t s) {
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::hc_pre_norm(h, mix, w, dim, hc, T, eps, x)) return;
+#endif
+#if defined(STRATA_USE_HIP)
+    if (small_lean(4) && hc == 4 && dim == 5120) {
+        strata_ds4_launch(hc_pre_norm_lean_kernel, T, 1024, 0, s, h, mix, w, dim, eps, x);
+        return;
+    }
 #endif
     strata_ds4_launch(hc_pre_norm_kernel, T, 1024, 0, s, h, mix, w, dim, hc, eps, x);
 }
@@ -2463,6 +2489,9 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
     strata_ds4_launch(compress_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
 }
 
+#if defined(STRATA_USE_HIP)
+void small_lean_force(int on) { g_small_lean.store(on); }
+#endif
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt) {
@@ -2476,6 +2505,18 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     if (strata::dsv41::metal_host::index_score(q, w, (const uint8_t*) k, heads, hd, T, n, cand, cand_stride, blk, &lim,
                                                out, out_stride, kfmt))
         return;
+#endif
+#if defined(STRATA_USE_HIP)
+    if (small_lean(1) && (long long) n * T <= 16384) {   // (past that the usual one's one wave a 64 positions is as fast)
+        const dim3 g64(cdiv(n, 64), T);
+        if (kfmt == kKvFp4p)
+            strata_ds4_launch(index_score_w64_kernel<kKvFp4p>, g64, 512, 0, s, q, w, (const uint8_t*) k, heads, n, cand, cand_stride, blk, lim, out,
+                                                               out_stride);
+        else
+            strata_ds4_launch(index_score_w64_kernel<kKvBf16>, g64, 512, 0, s, q, w, (const uint8_t*) k, heads, n, cand, cand_stride, blk, lim, out,
+                                                               out_stride);
+        return;
+    }
 #endif
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
