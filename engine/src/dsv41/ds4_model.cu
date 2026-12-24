@@ -12,6 +12,7 @@
 //   moe(x): 6 of 384 routed experts (sqrt-softplus scores, biased top-k) + the shared expert
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
+#include "ds4_host_stage.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
@@ -2183,6 +2184,28 @@ struct Model::Impl {
         int na = nm;
         while (na > 1 && (g.heads % na != 0 || g.o_groups % na != 0)) --na;
         return na;
+    }
+    // a conversation's state to and from its std::vectors (st: the device's stream; now: a copy the caller does not wait for later).
+    // HIP: through page-locked memory (ds4_host_stage.hpp), done on return; DS4_HOST_STAGE=0: straight, as on CUDA
+    HostStage host_stage;
+    static bool staged() {
+#if defined(STRATA_USE_HIP)
+        static const bool on = [] {
+            const char* v = std::getenv("DS4_HOST_STAGE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+#else
+        return false;
+#endif
+    }
+    cudaError_t state_out(void* host, const void* dev, size_t n, cudaStream_t st, bool now = false) {
+        if (staged()) return host_stage.to_host(host, dev, n, st);
+        return now ? cudaMemcpy(host, dev, n, cudaMemcpyDeviceToHost) : cudaMemcpyAsync(host, dev, n, cudaMemcpyDeviceToHost, st);
+    }
+    cudaError_t state_in(void* dev, const void* host, size_t n, cudaStream_t st, bool now = false) {
+        if (staged()) return host_stage.to_device(dev, host, n, st);
+        return now ? cudaMemcpy(dev, host, n, cudaMemcpyHostToDevice) : cudaMemcpyAsync(dev, host, n, cudaMemcpyHostToDevice, st);
     }
     // host-mapped memory (the same address on the host and every device), zeroed
     template <class T>
@@ -7621,13 +7644,12 @@ struct Model::Impl {
             Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
             c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
+            state_out(c.win[i].data(), l.win, c.win[i].size(), d.st);
             if (l.c_kv) {
                 c.comp[2 * i].resize((size_t) l.ratio * g.hd);
                 c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
+                state_out(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, d.st);
+                state_out(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4, d.st);
             }
         }
         for (Dev& d : devs) {
@@ -7727,11 +7749,10 @@ struct Model::Impl {
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                state_in(l.win, c.win[i].data(), c.win[i].size(), d.st);
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    state_in(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, d.st);
+                    state_in(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4, d.st);
                 }
             }
         for (Dev& d : devs) {
@@ -7830,7 +7851,7 @@ struct Model::Impl {
             put(&wb, 8);
             if (at_mark != nullptr) {   // (the ring and the partial group as the mark kept them)
                 std::memcpy(p + off, at_mark->win[i].data(), (size_t) wb);
-            } else if (cudaMemcpy(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            } else if (state_out(p + off, l.win, (size_t) wb, d.st, true) != cudaSuccess) {
                 err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                 return 0;
             }
@@ -7842,8 +7863,8 @@ struct Model::Impl {
                 if (at_mark != nullptr) {
                     std::memcpy(p + off, at_mark->comp[2 * i].data(), cb);
                     std::memcpy(p + off + cb, at_mark->comp[2 * i + 1].data(), cb);
-                } else if (cudaMemcpy(p + off, l.c_kv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                           cudaMemcpy(p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                } else if (state_out(p + off, l.c_kv, cb, d.st, true) != cudaSuccess ||
+                           state_out(p + off + cb, l.c_score, cb, d.st, true) != cudaSuccess) {
                     err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
                     return 0;
                 }
@@ -7863,8 +7884,8 @@ struct Model::Impl {
             }
             const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
             cudaSetDevice(devs[(size_t) di].id);
-            if (cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                (ik != nullptr && cudaMemcpy(p + off + cb, ik, ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
+            if (state_out(p + off, ckv, cb, devs[(size_t) di].st, true) != cudaSuccess ||
+                (ik != nullptr && state_out(p + off + cb, ik, ib, devs[(size_t) di].st, true) != cudaSuccess)) {
                 err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                 return 0;
             }
@@ -7968,7 +7989,7 @@ struct Model::Impl {
             for (int m = 0; m < l.nm; ++m) {
                 Layer& lm = member(l, m);
                 cudaSetDevice(devs[(size_t) lm.dev].id);   // (a tensor-parallel group's members sit on different GPUs: #4350)
-                if (cudaMemcpy(lm.win, data + off, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (state_in(lm.win, data + off, (size_t) wb, devs[(size_t) lm.dev].st, true) != cudaSuccess) {
                     err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
@@ -7989,8 +8010,8 @@ struct Model::Impl {
                 for (int m = 0; m < l.nm; ++m) {
                     Layer& lm = member(l, m);
                     cudaSetDevice(devs[(size_t) lm.dev].id);
-                    if (cudaMemcpy(lm.c_kv, data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess ||
-                        cudaMemcpy(lm.c_score, data + off + cb, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (state_in(lm.c_kv, data + off, cb, devs[(size_t) lm.dev].st, true) != cudaSuccess ||
+                        state_in(lm.c_score, data + off + cb, cb, devs[(size_t) lm.dev].st, true) != cudaSuccess) {
                         err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
@@ -8019,12 +8040,12 @@ struct Model::Impl {
             for (size_t di = 0; di < devs.size(); ++di) {
                 if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
                 cudaSetDevice(devs[di].id);
-                if (s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (s.ckv[di] != nullptr && state_in(s.ckv[di], data + off, cb, devs[di].st, true) != cudaSuccess) {
                     err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
                 if (s.ik[di] != nullptr &&
-                    cudaMemcpy(s.ik[di], data + off + cb, ib, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    state_in(s.ik[di], data + off + cb, ib, devs[di].st, true) != cudaSuccess) {
                     err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
@@ -13811,15 +13832,14 @@ struct Model::Impl {
             cudaSetDevice(dv.id);
             const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
             ckp.win[i].resize((size_t) g.win * win_rb());
-            CK(cudaMemcpyAsync(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(),
-                               cudaMemcpyDeviceToHost, dv.st));
+            CK(state_out(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(), dv.st));
             if (l.c_kv) {
                 ckp.comp[2 * i].resize((size_t) l.ratio * g.hd);
                 ckp.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                CK(cudaMemcpyAsync(ckp.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv,
-                                   ckp.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, dv.st));
-                CK(cudaMemcpyAsync(ckp.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
-                                   ckp.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+                CK(state_out(ckp.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv,
+                             ckp.comp[2 * i].size() * 4, dv.st));
+                CK(state_out(ckp.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
+                             ckp.comp[2 * i + 1].size() * 4, dv.st));
             }
         }
         for (Dev& dv : devs) {
@@ -15475,7 +15495,7 @@ struct Model::Impl {
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
         // (on d.st: the legacy stream is not ordered after the non-blocking d.st's head; Project Maya #619)
-        return cudaMemcpyAsync(out.data(), d.logits, out.size() * 4, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
+        return state_out(out.data(), d.logits, out.size() * 4, d.st) == cudaSuccess &&
                cudaStreamSynchronize(d.st) == cudaSuccess;
     }
 
