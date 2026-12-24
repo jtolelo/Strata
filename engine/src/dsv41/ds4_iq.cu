@@ -1217,6 +1217,90 @@ __global__ void __launch_bounds__(kThreads) mv_q5k_kernel(const Jobs J) {
             if (lane32 == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+#if defined(STRATA_USE_HIP)
+// mv_q5k_kernel with R rows a warp for one load of the activations and one sum of them (gfx90a; NC: exactly every job's columns, W warps a
+// block, n a multiple of R).  Each row's arithmetic and its order are mv_q5k_kernel's: the same bits.
+template <int NC, int R, int W>
+__global__ void __launch_bounds__(W * 32) mv_q5k_rows_kernel(const Jobs J) {
+    __shared__ __align__(16) uint4 stage[W][R][4][11];
+    const MvJob& b = J.j[blockIdx.y];
+    const int warp = threadIdx.x >> 5, row = (blockIdx.x * W + warp) * R;
+    if (row >= b.n) return;
+    const int lane32 = threadIdx.x & 31, bg = lane32 >> 3, ib = lane32 & 7;
+    const uint8_t* w = b.w + (size_t) row * b.ld;
+    const int nblk = b.k / 256, nsb = b.k / 32;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    for (int blk0 = 0; blk0 < nblk; blk0 += 4) {
+        const int blk = blk0 + bg, kb = blk * 8 + ib;
+        const bool ok = (blk < nblk);
+        int4 xa[NC], xb[NC];
+        float xd[NC];
+        uint4 w0[R], w1[R];
+        const bool full = blk0 + 4 <= nblk, more = full ? lane32 < 12 : ib < 3;
+        if (ok) {   // every load of the step first
+            const size_t o0 = full ? (size_t) blk0 * 176 + lane32 * 16 : (size_t) blk * 176 + ib * 16, o1 = o0 + (full ? 512 : 128);
+#pragma unroll
+            for (int r = 0; r < R; ++r) w0[r] = *(const uint4*) (w + r * b.ld + o0);
+#pragma unroll
+            for (int r = 0; r < R; ++r) w1[r] = *(const uint4*) (w + r * b.ld + (more ? o1 : o0));   // (always a load: no branch between them)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                xa[c] = xp[0], xb[c] = xp[1], xd[c] = b.xd[(size_t) c * nsb + kb];
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                uint4* st = full ? &stage[warp][r][0][0] + lane32 : stage[warp][r][bg] + ib;
+                st[0] = w0[r];
+                st[more ? (full ? 32 : 8) : 0] = w1[r];
+            }
+        }
+        __syncwarp();
+        if (ok) {
+            float xs[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                int s = __dp4a(0x01010101, xa[c].x, 0);
+                s = __dp4a(0x01010101, xa[c].y, s); s = __dp4a(0x01010101, xa[c].z, s); s = __dp4a(0x01010101, xa[c].w, s);
+                s = __dp4a(0x01010101, xb[c].x, s); s = __dp4a(0x01010101, xb[c].y, s); s = __dp4a(0x01010101, xb[c].z, s); s = __dp4a(0x01010101, xb[c].w, s);
+                xs[c] = (float) s;
+            }
+            const int sh = 4 * (ib & 1);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* bp = (const uint8_t*) stage[warp][r][bg];
+                int sc, m;
+                q4k_scale(bp + 4, ib, sc, m);
+                const float d_sc = __fmul_rn(h2f(bp), (float) sc), m_val = __fmul_rn(h2f(bp + 2), (float) m);
+                const uint4 *qs = (const uint4*) (bp + 48 + 32 * (ib >> 1)), *qh = (const uint4*) (bp + 16);
+                const uint4 a = qs[0], a2 = qs[1], h = qh[0], h2 = qh[1];
+                const auto code = [&](uint32_t lo, uint32_t hi) { return (int) (((lo >> sh) & 0x0f0f0f0fu) | (((hi >> ib) & 0x01010101u) << 4)); };
+                const int q[8] = {code(a.x, h.x), code(a.y, h.y), code(a.z, h.z), code(a.w, h.w), code(a2.x, h2.x), code(a2.y, h2.y), code(a2.z, h2.z), code(a2.w, h2.w)};
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    int dot = __dp4a(q[0], xa[c].x, 0);
+                    dot = __dp4a(q[1], xa[c].y, dot); dot = __dp4a(q[2], xa[c].z, dot); dot = __dp4a(q[3], xa[c].w, dot);
+                    dot = __dp4a(q[4], xb[c].x, dot); dot = __dp4a(q[5], xb[c].y, dot); dot = __dp4a(q[6], xb[c].z, dot); dot = __dp4a(q[7], xb[c].w, dot);
+                    const float v = __fsub_rn(__fmul_rn(d_sc, (float) dot), __fmul_rn(m_val, xs[c]));
+                    acc[r][c] = fmaf(xd[c], v, acc[r][c]);
+                }
+            }
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float v = warp_sum(acc[r][c]);
+            if (lane32 == 0) b.y[c * b.ycs + row + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row + r] : 0.0f);
+        }
+}
+#endif
 
 // ---------------------------------------------------------------- the prompt sets' light experts
 // A set's experts of a few rows (<= kLightRows: a prompt of a few hundred tokens spreads ~10 over most of 384 experts)
@@ -1729,6 +1813,31 @@ static bool dq_q5k_old() {
     return old;
 }
 
+#if defined(STRATA_USE_HIP)
+// DS4_Q5K_ROWS: 1 mv_q5k_rows_kernel, 0 not; default on gfx90a, where it was measured
+std::atomic<int> q5k_rows_mode{-1};
+bool q5k_rows(const Jobs& J, int nj, int max_n, int nc, cudaStream_t s) {
+    int v = q5k_rows_mode.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("DS4_Q5K_ROWS");
+        v = e != nullptr ? std::atoi(e) != 0 : lean_default();
+        q5k_rows_mode.store(v, std::memory_order_relaxed);
+    }
+    if (v == 0 || nc > 6) return false;
+    for (int i = 0; i < nj; ++i)
+        if (J.j[i].ncol != nc || J.j[i].n % 2 != 0) return false;
+    const auto go = [&](auto kernel, int w) { strata_ds4_launch(kernel, dim3((unsigned) ((max_n + 2 * w - 1) / (2 * w)), (unsigned) nj), w * 32, 0, s, J); };
+    switch (nc) {
+        case 1: go(mv_q5k_rows_kernel<1, 2, 8>, 8); break;
+        case 2: go(mv_q5k_rows_kernel<2, 2, 8>, 8); break;
+        case 3: go(mv_q5k_rows_kernel<3, 2, 8>, 8); break;
+        case 4: go(mv_q5k_rows_kernel<4, 2, 8>, 8); break;
+        case 5: go(mv_q5k_rows_kernel<5, 2, 4>, 4); break;
+        default: go(mv_q5k_rows_kernel<6, 2, 4>, 4); break;
+    }
+    return true;
+}
+#endif
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     if constexpr (T == kQ5_K) {
@@ -1742,6 +1851,9 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
             }
             if (aligned16) {
                 const dim3 qgrid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+#if defined(STRATA_USE_HIP)
+                if (q5k_rows(J, nj, max_n, max_c, s)) return;
+#endif
                 if (max_c <= 1) strata_ds4_launch(mv_q5k_kernel<1>, qgrid, kThreads, 0, s, J);
                 else if (max_c <= 4) strata_ds4_launch(mv_q5k_kernel<4>, qgrid, kThreads, 0, s, J);
                 else if (max_c <= 8) strata_ds4_launch(mv_q5k_kernel<8>, qgrid, kThreads, 0, s, J);
@@ -2248,7 +2360,12 @@ const char* name(int t) {
     }
 }
 
-void lean_force(int on) { lean_mode.store(on, std::memory_order_relaxed); }
+void lean_force(int on) {
+    lean_mode.store(on, std::memory_order_relaxed);
+#if defined(STRATA_USE_HIP)
+    q5k_rows_mode.store(on, std::memory_order_relaxed);
+#endif
+}
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 #if defined(STRATA_METAL)
     // gate_up_kernel on the Metal dispatch (the prompt / window path's expert GEMM); the launch below is the fallback

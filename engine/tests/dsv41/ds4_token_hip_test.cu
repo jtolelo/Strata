@@ -147,7 +147,48 @@ int main(int argc, char** argv) {
         }
         cudaFree(dw);
     }
-    if (bench) return 0;
+    // the dense Q5_K products
+    struct Shape { const char* n; int k, r, jobs; };
+    for (const Shape sh : {Shape{"q_b", 1280, 32768, 1}, Shape{"output_a", 4096, 1024, 8}, Shape{"output_b", 8192, 5120, 1}, Shape{"shexp gate+up", 5120, 2304, 2}, Shape{"shexp down", 2304, 5120, 1}}) {
+        const size_t rb = iq::row_bytes(iq::kQ5_K, sh.k), sz = rb * sh.r * sh.jobs;
+        std::vector<uint32_t> w(sz / 4);
+        for (uint32_t& v : w) v = rng();
+        for (size_t i = 0; i < sz; i += 176) w[i / 4] = (w[i / 4] & 0x03ff03ffu) | 0x20002000u;   // (finite d and m)
+        std::vector<int8_t> xq((size_t) 8 * sh.k * sh.jobs);
+        for (auto& v : xq) v = (int8_t) ((int) (rng() % 255) - 127);
+        std::vector<float> xd((size_t) 8 * sh.k / 32 * sh.jobs), bias((size_t) sh.r);
+        for (auto& v : xd) v = 0.01f * (1.0f + std::abs(nd(rng)));
+        for (auto& v : bias) v = nd(rng);
+        uint32_t* dw = up(w);
+        int8_t* dq = up(xq);
+        float *dd = up(xd), *db = up(bias), *y;
+        const size_t ny = (size_t) 8 * sh.r * sh.jobs;
+        CK(cudaMalloc(&y, ny * 4));
+        for (int T : {1, 2, 3, 4, 5, 6, 8}) {
+            iq::MvJob j[8];
+            for (int i = 0; i < sh.jobs; ++i) {
+                j[i].w = (const uint8_t*) dw + (size_t) i * rb * sh.r; j[i].ld = rb; j[i].type = iq::kQ5_K; j[i].k = sh.k; j[i].n = sh.r; j[i].ncol = T;
+                j[i].xq = dq + (size_t) 8 * sh.k * i; j[i].xd = dd + (size_t) 8 * sh.k / 32 * i; j[i].y = y + (size_t) i * sh.r; j[i].ycs = (size_t) sh.r * sh.jobs;
+                if (i == 1) j[i].bias = db, j[i].alpha = 0.7f;
+            }
+            std::vector<float> ref(ny), v(ny);
+            double us[2];
+            for (int lean : {0, 1}) {
+                iq::lean_force(lean);
+                CK(cudaMemset(y, 0, ny * 4));
+                if (!iq::mv(j, sh.jobs, nullptr)) ++bad;
+                CK(cudaDeviceSynchronize());
+                CK(cudaMemcpy(lean ? v.data() : ref.data(), y, ny * 4, cudaMemcpyDeviceToHost));
+                us[lean] = bench ? 1000 * time_ms(40, [&] { iq::mv(j, sh.jobs, nullptr); }) : 0.0;
+            }
+            const bool ok = std::memcmp(ref.data(), v.data(), ny * 4) == 0;
+            bad += !ok;
+            std::printf("Q5_K %-14s T=%d: %s", sh.n, T, ok ? "the same bits" : "DIFFERENT");
+            if (bench) std::printf(", usual %.1f us, lean %.1f us", us[0], us[1]);
+            std::printf("\n");
+        }
+        for (void* p : {(void*) dw, (void*) dq, (void*) dd, (void*) db, (void*) y}) cudaFree(p);
+    }
     std::printf(bad ? "FAILED: %d\n" : "ALL PASSED\n", bad);
     return bad ? 1 : 0;
 }
