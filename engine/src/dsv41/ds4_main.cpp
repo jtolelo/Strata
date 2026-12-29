@@ -2156,7 +2156,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         g.rows[dix[j]].push_back(d[j][(size_t) x]);
                 }
             };
-            const auto begin = [&](int k) {
+            const auto begin = [&](int k, int kp = -1) {   // (kp: that group to the second card with it)
                 Grp& g = G[k];
                 if (failed || g.need.empty()) return;
                 std::vector<const int*> tp;
@@ -2166,7 +2166,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     tp.push_back(g.rows[i].data());
                     lens.push_back((int) g.rows[i].size());
                 }
-                if (!m.pipe_begin(k, sv.data(), tp.data(), lens.data(), (int) sv.size(), err)) return fail();
+                if (!m.pipe_push_begin(kp, k, sv.data(), tp.data(), lens.data(), (int) sv.size(), err)) return fail();
+                if (kp >= 0) G[kp].begun = false, G[kp].pushed = true;
                 g.begun = true;
             };
             const auto push = [&](int k) {
@@ -2216,12 +2217,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 ++turns;
                 const bool end = over() || turns / 2 >= most;
                 if (!end) prepare(G[k]);
-                push(k ^ 1);
                 if (end) {
+                    push(k ^ 1);
                     take(k ^ 1);
                     break;
                 }
-                begin(k);
+                if (G[k ^ 1].begun && !G[k].need.empty()) begin(k, k ^ 1);
+                else {
+                    push(k ^ 1);
+                    begin(k);
+                }
             }
             return std::max(1, turns / 2);
         };
@@ -3046,13 +3051,13 @@ int check_multi(strata::ds4::Model& m, const std::vector<int>& ids, int n) {
             t_draft += now_ms() - t;
             return true;
         };
-        const auto begin = [&](int k) -> bool {
+        const auto begin = [&](int k, bool other = false) -> bool {   // (other: the other group to the second card with it)
             if (run[k].empty()) return true;
             const double t = now_ms();
             std::vector<const int*> tp;
             std::vector<int> lens;
             for (const auto& r : rows_of[k]) tp.push_back(r.data()), lens.push_back((int) r.size());
-            const bool ok = m.pipe_begin(k, run[k].data(), tp.data(), lens.data(), (int) run[k].size(), err);
+            const bool ok = m.pipe_push_begin(other ? k ^ 1 : -1, k, run[k].data(), tp.data(), lens.data(), (int) run[k].size(), err);
             t_queue += now_ms() - t;
             return ok;
         };
@@ -3083,7 +3088,8 @@ int check_multi(strata::ds4::Model& m, const std::vector<int>& ids, int n) {
         double ms_both = 0;        // while both groups run: the server fills the groups again, this check does not
         long long tok_both = 0;
         for (int k = 0; ok && (!run[0].empty() || !run[1].empty()); k ^= 1) {
-            ok = take(k) && drafts_of(k) && push(k ^ 1) && begin(k);
+            const bool both = !run[k ^ 1].empty();
+            ok = take(k) && drafts_of(k) && (both && !run[k].empty() ? begin(k, true) : push(k ^ 1) && begin(k));
             if (!run[0].empty() && !run[1].empty()) {
                 ms_both = now_ms() - t0;
                 tok_both = 0;

@@ -16255,39 +16255,23 @@ struct Model::Impl {
             m.repl_defer = nullptr;
         }
     };
-    bool pipe_begin(int k, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
-        if (!two_groups || k < 0 || k > 1 || pipe[k].stage != 0 || pipe[1 - k].stage == 1) {
-            err = "two groups: not this one's turn to begin";
-            return false;
-        }
-        if (!runs_ok(sv, toks, lens, n, true, err)) return false;
-        for (const MRun& r : pipe[1 - k].runs)
-            for (int i = 0; i < n && pipe[1 - k].stage != 0; ++i)
-                if (r.seq == sv[i]) {
-                    err = "conversation " + std::to_string(sv[i]) + " in both groups";
-                    return false;
-                }
-        const double t0 = now_ms();
+    // group k's rows on the host (parked): their Engram rows asked for, the window planned
+    void pipe_rows(int k, const int* sv, const int* const* toks, const int* lens, int n) {
         PipeG& G = pipe[k];
         WinPlan& wp = G.wp;
         wp = WinPlan{};
         wp.grp = k;
-        seq_park();
-        std::vector<int> tk = runs_rows(wp, G.runs, sv, toks, lens, n, true);
+        const std::vector<int> tk = runs_rows(wp, G.runs, sv, toks, lens, n, true);
         G.T = wp.nrow;
-        const int T = G.T, D = g.dim;
+        const int D = g.dim;
         const size_t per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
         for (int li = 0; li < pk.eg_layers; ++li)
-            eg_issue(0, T, li, G.h_eg + (size_t) li * kWin * per, *G.eg[(size_t) li], &wp);
-        for (int t = 0; t < T; ++t)
+            eg_issue(0, G.T, li, G.h_eg + (size_t) li * kWin * per, *G.eg[(size_t) li], &wp);
+        for (int t = 0; t < G.T; ++t)
             std::memcpy(G.h_emb + (size_t) t * D, embed_pinned + (size_t) tk[(size_t) t] * D, (size_t) D * 2);
-        plan_window(0, T, wp, false);
+        plan_window(0, G.T, wp, false);
         G.defer.clear();
         G.stage = 1;
-        const bool ok = pipe_first(k, err);
-        seq_unpark();
-        st.layer_ms += now_ms() - t0;
-        return ok;
     }
     void pipe_hand(PipeG& G, Dev& d, bool put, void** dv, uint8_t** hv, size_t* nb) const {
         const Xfer x = hand_xfer(G.bounce, d, G.T, put);
@@ -16297,38 +16281,35 @@ struct Model::Impl {
             nb[i] = x.bytes[i];
         }
     }
-    bool pipe_layers(PipeG& G, int a, int b, std::string& err) {
-        for (int il = a; il < b; ++il) G.wp.seq[il] = issue_seq(il);
-        for (int il = a; il < b; ++il)
-            if (!tap(devs[(size_t) L[(size_t) il].dev], il, G.T, err) || !layer(L[(size_t) il], 0, 0, G.T, G.wp, err)) return false;
-        return true;
-    }
-    bool pipe_first(int k, std::string& err) {
+    bool pipe_layer(int k, int il, std::string& err) {
         PipeG& G = pipe[k];
-        PipeScope in(*this, k, true);
+        PipeScope in(*this, k, il < pipe_cut);
+        G.wp.seq[il] = issue_seq(il);
+        return tap(devs[(size_t) L[(size_t) il].dev], il, G.T, err) && layer(L[(size_t) il], 0, 0, G.T, G.wp, err);
+    }
+    bool pipe_first_open(int k, std::string& err) {   // the embedding rows
+        PipeG& G = pipe[k];
         Dev& d = devs[0];
         cudaSetDevice(d.id);
         CK(emb_upload(d.emb_rows, G.h_emb, (size_t) G.T * g.dim * 2, d.st));
         embed(d.emb_rows, G.T, d.h, g.dim, g.hc, d.st);
         init_pre(d.pre, G.T, d.st);
-        if (!pipe_layers(G, 0, pipe_cut, err)) return false;
+        return true;
+    }
+    bool pipe_first_close(int k, std::string& err) {   // the first card's result to the host
+        PipeG& G = pipe[k];
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
         void* dv[4];
         uint8_t* hv[4];
         size_t nb[4];
-        cudaSetDevice(d.id);
         pipe_hand(G, d, true, dv, hv, nb);
         for (int i = 0; i < 4; ++i) CK(cudaMemcpyAsync(hv[i], dv[i], nb[i], cudaMemcpyDeviceToHost, d.st));
         CK(cudaEventRecord(G.ev_out, d.st));
         return true;
     }
-    bool pipe_push(int k, std::string& err) {
-        if (!two_groups || k < 0 || k > 1 || pipe[k].stage != 1 || pipe[1 - k].stage == 2) {
-            err = "two groups: not this one's turn on the second card";
-            return false;
-        }
-        const double t0 = now_ms();
+    bool pipe_second_open(int k, std::string& err) {   // ... and to the second card, with the sources' new rows
         PipeG& G = pipe[k];
-        PipeScope in(*this, k, false);
         Dev& d = devs[1];
         cudaSetDevice(d.id);
         CK(cudaStreamWaitEvent(d.st, G.ev_out, 0));
@@ -16341,16 +16322,72 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(d.st, r.ev, 0));
             CK(cudaMemcpyAsync(r.dst, r.src, r.bytes, cudaMemcpyHostToDevice, d.st));
         }
-        seq_park();   // (attn_core reads each conversation's buffers from sqs)
-        const bool ok = pipe_layers(G, pipe_cut, g.nl, err);
-        seq_unpark();
-        if (!ok) return false;
-        n_logits = G.T;
+        return true;
+    }
+    bool pipe_second_close(int k, std::string& err) {   // the head
+        n_logits = pipe[k].T;
         logits_all = false;
-        G.stage = 2;
-        const bool hok = head_rows_dev(head_dev, G.T, err);
+        pipe[k].stage = 2;
+        return head_rows_dev(head_dev, pipe[k].T, err);
+    }
+    bool pipe_begin(int k, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
+        return pipe_go(-1, k, sv, toks, lens, n, err);
+    }
+    bool pipe_push(int k, std::string& err) { return pipe_go(k, -1, nullptr, nullptr, nullptr, 0, err); }
+    // group kp to the second card and group kb to the first (either one -1: only the other), a layer of each in turn: both
+    // cards have work from the start, where one group's whole queueing (3 to 4 ms) would leave the other's card waiting
+    bool pipe_go(int kp, int kb, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
+        if (!two_groups || kp > 1 || kb > 1 || (kp < 0 && kb < 0) || kp == kb) {
+            err = "two groups: no such group";
+            return false;
+        }
+        if (kp >= 0 && (pipe[kp].stage != 1 || pipe[1 - kp].stage == 2)) {
+            err = "two groups: not this one's turn on the second card";
+            return false;
+        }
+        if (kb >= 0) {
+            const PipeG& O = pipe[1 - kb];   // (the other one)
+            if (pipe[kb].stage != 0 || (O.stage == 1 && kp < 0)) {
+                err = "two groups: not this one's turn to begin";
+                return false;
+            }
+            if (!runs_ok(sv, toks, lens, n, true, err)) return false;
+            for (const MRun& r : O.runs)
+                for (int i = 0; i < n && O.stage != 0; ++i)
+                    if (r.seq == sv[i]) {
+                        err = "conversation " + std::to_string(sv[i]) + " in both groups";
+                        return false;
+                    }
+        }
+        const double t0 = now_ms();
+        seq_park();   // (attn_core reads each conversation's buffers from sqs)
+        const bool ok = pipe_queue(kp, kb, sv, toks, lens, n, err);
+        seq_unpark();
         st.layer_ms += now_ms() - t0;
-        return hok;
+        return ok;
+    }
+    bool pipe_queue(int kp, int kb, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
+        int b = pipe_cut, a = 0;   // the next layer of kp, of kb
+        const int be = kp >= 0 ? g.nl : b, ae = kb >= 0 ? pipe_cut : 0;
+        if (kp >= 0) {
+            if (!pipe_second_open(kp, err)) return false;
+            for (int i = 0; i < 2 && b < be; ++i)   // (its card's work while the host gets kb's rows)
+                if (!pipe_layer(kp, b++, err)) return false;
+        }
+        if (kb >= 0) {
+            pipe_rows(kb, sv, toks, lens, n);
+            if (!pipe_first_open(kb, err)) return false;
+        }
+        while (a < ae || b < be) {
+            if (a < ae && !pipe_layer(kb, a++, err)) return false;
+            if (a == ae && kb >= 0 && pipe[kb].T > 0 && ae > 0) {
+                if (!pipe_first_close(kb, err)) return false;
+                ++a;   // (closed once)
+            }
+            if (b < be && !pipe_layer(kp, b++, err)) return false;
+            if (b == be && kp >= 0 && pipe[kp].stage == 1 && !pipe_second_close(kp, err)) return false;
+        }
+        return true;
     }
     void pipe_reset() {
         for (Dev& d : devs) {
@@ -16798,6 +16835,9 @@ bool Model::pipe_begin(int k, const int* seqs, const int* const* toks, const int
     return p_->pipe_begin(k, seqs, toks, lens, n, err);
 }
 bool Model::pipe_push(int k, std::string& err) { return p_->pipe_push(k, err); }
+bool Model::pipe_push_begin(int kp, int kb, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
+    return p_->pipe_go(kp, kb, seqs, toks, lens, n, err);
+}
 bool Model::pipe_wait(int k, std::string& err) { return p_->pipe_wait(k, err); }
 void Model::pipe_reset() { p_->pipe_reset(); }
 void Model::reset() { p_->reset(); }

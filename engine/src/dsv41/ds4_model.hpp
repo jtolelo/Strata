@@ -242,6 +242,8 @@ public:
     bool two_groups() const;
     bool pipe_begin(int k, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
     bool pipe_push(int k, std::string& err);
+    /// pipe_push(kp) and pipe_begin(kb, ...) in one, a layer of each in turn: both cards have work sooner
+    bool pipe_push_begin(int kp, int kb, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
     bool pipe_wait(int k, std::string& err);
     void pipe_reset();   // after an error: both cards idle, the rows on their way forgotten
 
