@@ -343,14 +343,9 @@ struct SuffixDrafter {
 struct CopyDrafter {
     bool enabled = std::getenv("STRATA_DS4_COPY") != nullptr && std::atoi(std::getenv("STRATA_DS4_COPY")) != 0;
     int min_len = 6, max_drafts = 7, rest = 0, match = 0;   // (8 rows a window: wider ones round in another order, and cost more a row)
-    bool propose(const std::vector<int32_t>& h, int tok, int room, std::vector<int>& out) {
-        out.clear();
+    // where the longest match ends (`match` its length), or -1
+    int find(const std::vector<int32_t>& h, int tok) {
         match = 0;
-        if (!enabled || room <= 2) return false;
-        if (rest > 0) {
-            --rest;
-            return false;
-        }
         const int n = (int) h.size();
         int best = -1;
         for (int p = n - 2; p >= min_len - 1 && match < 64; --p) {   // (h does not hold tok yet)
@@ -359,22 +354,33 @@ struct CopyDrafter {
             while (l < 64 && l <= p && h[(size_t) (p - l)] == h[(size_t) (n - l)]) ++l;
             if (l > match) match = l, best = p;
         }
-        if (match < min_len) return false;
+        return match < min_len ? -1 : best;
+    }
+    bool propose(const std::vector<int32_t>& h, int tok, int room, std::vector<int>& out) {
+        out.clear();
+        match = 0;
+        if (!enabled || room <= 2) return false;
+        if (rest > 0) {
+            --rest;
+            return false;
+        }
+        const int n = (int) h.size(), best = find(h, tok);
+        if (best < 0) return false;
         const int k = std::min({max_drafts, match, room - 1, n - 1 - best});
         for (int j = 1; j <= k; ++j) out.push_back(h[(size_t) (best + j)]);
         return k >= 2;
     }
     void record(int acc) { if (acc == 0) rest = 4; }
 } g_copy;
-// (tests: DS4_TUNE_FILE names a file of "conf cum copy min_len max_drafts tag", read at every request)
-struct Tune { float conf = -1, cum = -1; } g_tune;
+// (tests: DS4_TUNE_FILE names a file of "conf cum copy min_len max_drafts ahead tag", read at every request)
+struct Tune { float conf = -1, cum = -1; int ahead = std::getenv("STRATA_DS4_AHEAD") ? std::atoi(std::getenv("STRATA_DS4_AHEAD")) : 0; } g_tune;   // (ahead: rows a window)
 static void tune_read() {
     static const char* const f = std::getenv("DS4_TUNE_FILE");
     if (f == nullptr) return;
     if (std::FILE* t = std::fopen(f, "r")) {
         int c = 0;
         char tag[64] = "";
-        if (std::fscanf(t, "%f %f %d %d %d %63s", &g_tune.conf, &g_tune.cum, &c, &g_copy.min_len, &g_copy.max_drafts, tag) == 6) {
+        if (std::fscanf(t, "%f %f %d %d %d %d %63s", &g_tune.conf, &g_tune.cum, &c, &g_copy.min_len, &g_copy.max_drafts, &g_tune.ahead, tag) == 7) {
             g_copy.enabled = c != 0;
             g_copy.rest = 0;
             g_round_tag = tag;
@@ -2309,6 +2315,83 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             return std::max(1, turns / 2);
         };
+        // a conversation alone that writes a long piece of its own text again: windows of it one after another, the next one on
+        // the first card while the second does the one before - on the bet that it is kept whole.  Ends (every request as after
+        // round_turn()) at the first token that differs, a line that comes, or `most` windows.  The windows done; 0: not now
+        const auto ahead_turn = [&](int most) -> int {
+            Act* ap = nullptr;
+            for (auto& p : acts)
+                if (!p->reading && !p->done) ap = p.get();
+            const int w = std::min(8, g_tune.ahead);
+            if (ap == nullptr || w < 2 || !g_copy.enabled || g_copy.rest > 0 || !ap->got.empty() || !(ap->r.spec < 0 ? spec : ap->r.spec != 0)) return 0;
+            Act& a = *ap;
+            bind(a.seq);
+            const long long room = std::min<long long>(a.r.hold.cap(a.limit) - a.produced, m.max_context() - m.seq_pos(a.seq)) - 1;   // (a.tok is not counted yet)
+            const std::vector<int32_t>& h = m.tokens();
+            const int at = g_copy.find(h, a.tok);
+            if (at < 0 || g_copy.match < 2 * w) return 0;
+            std::vector<int> s{a.tok};   // the bet: a.tok, then what followed it there
+            for (size_t i = (size_t) at + 1; i < h.size() && (long long) s.size() < room; ++i) s.push_back(h[i]);
+            if ((int) s.size() < 2 * w) return 0;
+            if (!write_tokens(a, true)) return 1;
+            std::fflush(stdout);
+            size_t x = 0;                       // the first token of s in no window yet
+            size_t from[2] = {0, 0}, len[2] = {0, 0};
+            const auto next_window = [&](int k) {
+                from[k] = x;
+                len[k] = std::min<size_t>((size_t) w, s.size() - x);
+                x += len[k];
+                return len[k] > 0;
+            };
+            const auto go = [&](int kp, int kb) {
+                const int* tp = kb >= 0 ? s.data() + from[kb] : nullptr;
+                const int n = kb >= 0 ? (int) len[kb] : 0;
+                return kb >= 0 ? m.pipe_push_begin(kp, kb, &a.seq, &tp, &n, 1, err) : m.pipe_push(kp, err);
+            };
+            int done = 0, k = 0;
+            next_window(0);
+            bool ok = go(-1, 0) && (next_window(1) ? go(0, 1) : go(0, -1));
+            while (ok) {
+                const double t0 = rt_now();
+                if (!(ok = m.pipe_wait(k, err))) break;
+                const std::vector<int> d(s.begin() + (long) from[k] + 1, s.begin() + (long) (from[k] + len[k]));
+                penalties(a.r);
+                int acc = 0, next = -1;
+                if (!(ok = m.verify_multi(0, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, acc, next, err))) break;
+                a.counter += (unsigned long long) acc + 1;
+                a.d_off += (long long) d.size();
+                a.d_acc += acc;
+                a.got.assign(d.begin(), d.begin() + acc);
+                a.got.push_back(next);
+                std::reverse(a.got.begin(), a.got.end());
+                a.tok = a.got.back();
+                a.got.pop_back();
+                ++done;
+                if (g_round_log != nullptr)
+                    std::fprintf(g_round_log, "%s\tahead\t%d\t%d\tms %.3f\n", g_round_tag.c_str(), (int) d.size(), acc, rt_now() - t0);
+                const bool more = len[k ^ 1] > 0 && acc == (int) d.size() && next == s[from[k ^ 1]];   // (else verify_multi dropped it)
+                len[k] = 0;
+                if (!more) {
+                    if (acc == 0) g_copy.rest = 4;
+                    break;
+                }
+                const bool end = done >= most || lines_posted.load(std::memory_order_acquire) != lines_taken || in.stopped(a.r.rid);
+                if (end || !write_tokens(a, true)) {
+                    ok = m.pipe_cancel(k ^ 1, err);
+                    break;
+                }
+                std::fflush(stdout);
+                ok = go(k ^ 1, next_window(k) ? k : -1);
+                k ^= 1;
+            }
+            if (!ok) {
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                m.pipe_reset();
+                a.finish = "cancel";
+                a.done = true;
+            }
+            return std::max(1, done);
+        };
         // its prompt read: its first token picked, and it writes from the next turn on
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
@@ -2487,6 +2570,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     int writing = 0;
                     for (const auto& a : acts) writing += !a->reading && !a->done;
                     if (m.two_groups() && writing > 1) rounds += pipe_turn(read_line.empty() ? 1 << 30 : std::max(1, read_rounds - rounds));
+                    else if (const int aw = m.two_groups() && writing == 1 ? ahead_turn(read_line.empty() ? 1 << 30 : std::max(1, read_rounds - rounds)) : 0)
+                        rounds += aw;
                     else if (round_turn()) ++rounds;
                 }
                 settle();
