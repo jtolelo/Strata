@@ -284,6 +284,9 @@ public:
     /// The pictures of the prompt about to be fed ({}: none): positions inside a span read its rows (and route with
     /// the image bias, and take no part in the Engram n-grams); the rest the embedding table's.
     void set_images(std::vector<Image> images);
+    /// The conversation slot_load brought back holds pictures at these spans (start, length): their positions take no part
+    /// in the Engram n-grams of what is read or written next, as when they were read.
+    void mark_pictures(const std::vector<std::pair<int64_t, int64_t>>& spans);
     /// The picture turn is over: a tower that lives in host memory between turns gives its graphics memory back (no-op otherwise).
     void vision_idle();
     /// True when the tower holds no graphics memory between picture turns.

@@ -8311,7 +8311,7 @@ struct Model::Impl {
             err = "the state's tokens do not match its position";
             return 0;
         }
-        if (!imgs.empty()) {
+        if (!imgs.empty() && imgs.front().start < ep) {   // (a picture still being read)
             err = "it holds pictures";
             return 0;
         }
@@ -16458,6 +16458,11 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
 void Model::vision_idle() { p_->vt.release_device(); }
 bool Model::vision_lazy() const { return p_->vt.lazy(); }
 bool Model::is_tight_vram() const { return p_->tight_prof().active; }
+void Model::mark_pictures(const std::vector<std::pair<int64_t, int64_t>>& spans) {
+    for (const auto& [start, len] : spans)
+        for (int64_t p = std::max<int64_t>(0, start); p < std::min(start + len, (int64_t) p_->ctoks.size()); ++p)
+            p_->ctoks[(size_t) p] = -1;
+}
 void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
