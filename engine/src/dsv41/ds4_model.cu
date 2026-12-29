@@ -1073,7 +1073,7 @@ struct Src {
     // per device (nullptr where no layer reads it): rows of kKvFp4 (the compressed KV), kKvFp4p (the index keys)
     std::vector<uint8_t*> ckv, ik;
     uint8_t *h_ckv = nullptr, *h_ik = nullptr;   // pinned: a window's new rows, on their way to the other devices
-    cudaEvent_t ev_ckv = nullptr, ev_ik = nullptr;
+    cudaEvent_t ev_ckv = nullptr, ev_ik = nullptr, ev_ckv2 = nullptr, ev_ik2 = nullptr;   // (2: the second group's)
     // threads: whether devices outside the source's group read it, and the host-mapped hand-off of a window's new rows
     // (ckv rows, then ik rows at kWin * hd) and its flag
     bool remote = false;
@@ -1278,6 +1278,7 @@ struct WinPlan {
     int nrow = 0;
     int rseq[kWin] = {};
     int64_t rpos[kWin] = {};
+    int grp = -1;           // (Impl::pipe_begin) the group of conversations this window is of: its Engram rows are the group's
     unsigned seq[kMaxL] = {};
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
@@ -1472,6 +1473,52 @@ struct Model::Impl {
     static constexpr double kPickRes = 0.9;  // (this share of the CPU-lane experts in RAM: windows if predicted faster)
     std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
     WinPlan wplan;
+    // a multi step's verify windows (step_runs with drafts): each one's conversation, rows, first position
+    struct MRun {
+        int seq = 0, r0 = 0, n = 0;
+        int64_t p0 = 0;
+        bool open = false;   // (its verdict not taken yet: verify_multi)
+    };
+    // Two groups of conversations on two cards (STRATA_DS4_TWO_GROUPS=1): one group's rows go through the first card's
+    // layers while the other group's go through the second's (pipe_begin / pipe_push / pipe_wait).  All work goes to each
+    // card's one queue in order, so the cards' buffers need no copy; what the host or both cards use while the other
+    // group is under way is each group's own: here, and the second half of ring_bak, c_snap, c_rows, h_taps, h_ckv, h_ik.
+    struct Repl {           // a source's new rows for the second card: copied in as the group gets there
+        uint8_t* dst = nullptr;
+        const uint8_t* src = nullptr;
+        size_t bytes = 0;
+        cudaEvent_t ev = nullptr;
+    };
+    struct PipeG {
+        WinPlan wp;
+        std::vector<MRun> runs;
+        int T = 0, stage = 0;            // 0: idle, 1: on the first card, 2: on the second
+        uint16_t* h_emb = nullptr;       // pinned
+        uint8_t *h_eg = nullptr, *bounce = nullptr;
+        cudaEvent_t ev_out = nullptr;
+        std::vector<std::unique_ptr<EgBatch>> eg;
+        std::vector<Repl> defer;
+    };
+    PipeG pipe[2];
+    bool two_groups = false;             // asked for and possible: the buffers are there (pipe_setup)
+    int pipe_cut = 0;                    // the second card's first layer
+    int grp_off = 0;                     // the group whose half of the shared buffers layer() and verify_multi use
+    std::vector<Repl>* repl_defer = nullptr;
+    // the routing requests by card, in each card's order (serve_lane answers whichever is there first)
+    bool lane_two = false;
+    unsigned lane_q[2][kRing] = {};
+    std::atomic<unsigned> lane_tail[2] = {};
+    unsigned issue_seq(int il) {
+        const unsigned s = ++seq_issued;
+        layer_of[s % kRing].store(il, std::memory_order_release);
+        if (lane_two) {
+            const int q = L[(size_t) il].dev == 0 ? 0 : 1;
+            const unsigned t = lane_tail[q].load(std::memory_order_relaxed);
+            lane_q[q][t % kRing] = s;
+            lane_tail[q].store(t + 1, std::memory_order_release);
+        }
+        return s;
+    }
 #if DS4_HAS_SM120_WAVE2
     // Task 15: Blackwell (sm_120) PCIe-overlapped expert streaming (`expert_overlap_sm120.cuh`, opt-in DS4_SM120_OVERLAP=1|2).
     sm120::OverlapRunner* overlap_runner = nullptr;
@@ -3544,12 +3591,18 @@ struct Model::Impl {
                     for (int j = 0; j < n[gi] && il < g.nl; ++j) L[(size_t) il++].grp = (int) gi;
                 for (; il < g.nl; ++il) L[(size_t) il].grp = (int) groups.size() - 1;
             }
+            // two groups of conversations: the drafter with the head, on the last card (its drafts come between two groups'
+            // layers there; on the first card they would wait behind the other group's)
+            if (two_groups_asked() && groups.size() == 2)
+                for (Layer& l : L)
+                    if (l.mtp) l.grp = 1;
             for (Layer& l : L) {
                 l.dev = groups[(size_t) l.grp].mem[0];
                 l.nm = l.mtp ? 1 : (int) groups[(size_t) l.grp].mem.size();   // (the drafter's blocks: on the lead alone)
             }
             head_dev = L[(size_t) g.nl - 1].dev;
             d_dev = g.n_mtp > 0 ? L[(size_t) g.nl].dev : 0;
+            pipe_setup();
         }
         // the dense weights (attention, the shared experts, the head) always live in VRAM - only the routed experts
         // can go to RAM, the CPU lane or the disk - so a GPU whose free memory cannot hold its layers' dense weights
@@ -3738,11 +3791,15 @@ struct Model::Impl {
             CK(cudaMemcpy(d.freqs_comp, freqs_comp.data(), freqs_comp.size() * 4, cudaMemcpyHostToDevice));
             for (Src& s : srcs) {
                 if (s.h_ckv == nullptr) {   // (its events belong to the source layer's device: it records them)
-                    if (!halloc(s.h_ckv, (size_t) kWin * ckv_rb(), err) || !halloc(s.h_ik, (size_t) kWin * ik_rb(), err))
-                        return false;
+                    const size_t hw = (size_t) kWin * (two_groups ? 2 : 1);
+                    if (!halloc(s.h_ckv, hw * ckv_rb(), err) || !halloc(s.h_ik, hw * ik_rb(), err)) return false;
                     CK(cudaSetDevice(devs[(size_t) L[(size_t) s.layer].dev].id));
                     CK(cudaEventCreateWithFlags(&s.ev_ckv, cudaEventDisableTiming));
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
+                    if (two_groups) {
+                        CK(cudaEventCreateWithFlags(&s.ev_ckv2, cudaEventDisableTiming));
+                        CK(cudaEventCreateWithFlags(&s.ev_ik2, cudaEventDisableTiming));
+                    }
                     CK(cudaSetDevice(d.id));
                 }
                 if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
@@ -3795,7 +3852,7 @@ struct Model::Impl {
             }
         }
         if (g.n_mtp > 0) {
-            if (!halloc(h_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err)) return false;
+            if (!halloc(h_taps, (size_t) (tap_cap + (two_groups ? kWin : 0)) * g.d_targets.size() * g.dim, err)) return false;
             CK(cudaSetDevice(devs[(size_t) d_dev].id));
             CK(cudaEventCreateWithFlags(&ev_seed, cudaEventDisableTiming));
             CK(cudaEventRecord(ev_seed, devs[(size_t) d_dev].st));
@@ -4217,6 +4274,11 @@ struct Model::Impl {
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
             for (auto& x : layer_of) x.store(-1);
+            if (!pipe_buffers(err)) return false;
+            lane_two = two_groups;
+            if (two_groups && o.verbose)
+                std::fprintf(stderr, "ds4: two groups of conversations: layers 0-%d and %d-%d each busy with one\n", pipe_cut - 1,
+                             pipe_cut, g.nl - 1);
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
@@ -5753,12 +5815,13 @@ struct Model::Impl {
             }
             if (!dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
             if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && !l.mtp) {
-                if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
+                const size_t ng = two_groups ? 2 : 1;   // (each group its own: the other's window runs before its verdict)
+                if (!dalloc(d, l.ring_bak, ng * kWin * win_rb(), err)) return false;
                 // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
                 //  compressor's rows by row - and each its own compressor snapshot, one a conversation; Project Maya #611)
                 if (l.kv_src && l.ratio > 1 &&
-                    (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
-                     !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err)))
+                    (!dalloc(d, l.c_snap, ng * 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
+                     !dalloc(d, l.c_rows, ng * 2 * kWin * g.hd, err)))
                     return false;
             }
             if (!dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct)) return false;
@@ -8737,7 +8800,9 @@ struct Model::Impl {
             }
         }
         const double t0 = now_ms();
-        Dev& d = devs[0];
+        // (two groups of conversations: the first card is full to the reserve, the second has the room - and keeps the tower)
+        const bool on_second = two_groups_asked() && devs.size() == 2;
+        Dev& d = devs[on_second ? 1 : 0];
         // the tower's tensors as BF16: the checkpoint's own, or a GGUF's mmproj (F32 norms / biases / marker rows, which
         // came from BF16, converted back exactly; mlp.w1 as the two files' gate and up, the halves of its rows)
         auto read = [this](const std::string& n, std::vector<int64_t>& shape, void* dst) {
@@ -8763,7 +8828,7 @@ struct Model::Impl {
         const bool use_cpu = o.vision_mode == "cpu" ||
                              (o.vision_mode != "gpu" && !integ && d.total < (22ull << 30));
         // lazy: the reserve every GPU keeps free is what the tower takes its graphics memory from for a picture turn
-        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ ? o.reserve_mib : -1;
+        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ && !on_second ? o.reserve_mib : -1;
         if (!vt.load(vg, d.id, read, err, lazy_reserve, use_cpu)) return false;
         if (vt.lazy())
             vt.set_lender([this](size_t bytes, uint8_t*& base, std::string& e) { return vision_lend(bytes, base, e); },
@@ -8784,7 +8849,7 @@ struct Model::Impl {
                          (double) vt.device_bytes() / (1 << 20),
                          use_cpu ? " (0 VRAM)" : (vt.lazy() ? " (in host memory between pictures)" : ""),
                          vt.max_patches(), (now_ms() - t0) / 1000.0);
-        if (!use_cpu && o.vision_lazy && !vt.lazy())
+        if (!use_cpu && o.vision_lazy && !vt.lazy() && !on_second)
             std::fprintf(stderr, "ds4: the picture tower stays on the card (%.0f MiB): %s\n", (double) vt.device_bytes() / (1 << 20),
                          gpu_integrated(d.id) ? "this GPU shares the PC's memory" : "--reserve-mib is too small to take it from");
         return true;
@@ -10475,11 +10540,18 @@ struct Model::Impl {
     // part, then the answer's seq.  Spins while requests come (a token's 40 layers), naps after 2 ms without one.
     void serve_lane() {
         unsigned next = 1;
+        unsigned head[2] = {0, 0};   // (lane_two: each card's next request)
         auto last = std::chrono::steady_clock::now();
         std::vector<Ent> ents;
         while (!quit.load(std::memory_order_relaxed)) {
+            int lq = -1;
+            for (int q = 0; q < 2 && lane_two && lq < 0; ++q) {
+                if (head[q] == lane_tail[q].load(std::memory_order_acquire)) continue;
+                const unsigned s = lane_q[q][head[q] % kRing];
+                if (*(volatile unsigned*) &reqs[s % kRing].seq == s) next = s, lq = q;
+            }
             Req& r = reqs[next % kRing];
-            if (*(volatile unsigned*) &r.seq != next) {
+            if (lane_two ? lq < 0 : *(volatile unsigned*) &r.seq != next) {
                 cpu_relax();
                 // (a decode layer takes ~2.8 ms on a Strix Halo, longer than the old 2 ms spin window, so the thread slept
                 // before every request and Windows' sleep_for(20 us) wakes after ~1 ms or more: the lane's round trip.  Now it
@@ -10686,7 +10758,8 @@ struct Model::Impl {
             }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
-            ++next;
+            if (lq >= 0) ++head[lq];
+            else ++next;
             last = std::chrono::steady_clock::now();
         }
     }
@@ -11950,8 +12023,7 @@ struct Model::Impl {
         dp.async = !sync_decode && T <= async_max_t;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
-            dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            dp.seq[il] = issue_seq(il);
         }
         const size_t hs = (size_t) T * H * D, rs = (size_t) g.win * g.hd;
         if (dump_d != nullptr && h_dump == nullptr &&
@@ -12156,8 +12228,7 @@ struct Model::Impl {
         dp.async = par || !sync_decode;   // (a multi step's rows always on the async path)
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
-            dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            dp.seq[il] = issue_seq(il);
         }
         int cur = d_dev;   // the device the blocks' rows are on
         const size_t nh = (size_t) NR * H * D * 4, np = (size_t) NR * 8 * 4;
@@ -14383,7 +14454,7 @@ struct Model::Impl {
 
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
-    void plan_window(int64_t p0, int T, WinPlan& wp) {
+    void plan_window(int64_t p0, int T, WinPlan& wp, bool issue = true) {   // (issue: the layers' routing requests too)
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows, and the
         //  host-routed path's sums for them were not its own decode's; Project Maya #611)
@@ -14409,15 +14480,14 @@ struct Model::Impl {
                 }
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
-            if (wp.async) {
+            if (wp.async && issue) {
 #if DS4_HAS_SM120_WAVE2
                 if (T == 1 && wp.nrow == 0 && overlap_layer_ready(il)) {
                     wp.seq[il] = 0u;
                 } else
 #endif
                 {
-                    wp.seq[il] = ++seq_issued;
-                    layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                    wp.seq[il] = issue_seq(il);
                 }
             }
         }
@@ -14624,8 +14694,8 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
         if (wait) CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
-        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
-                             cudaMemcpyDeviceToHost, d.st));
+        CK(cudaMemcpy2DAsync(h_taps + (size_t) tap_row0() * nt * D + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
+                             (size_t) T, cudaMemcpyDeviceToHost, d.st));
         return true;
     }
 
@@ -14919,6 +14989,10 @@ struct Model::Impl {
         CK(cudaEventRecord(ev, d.st));
         for (size_t od = 0; od < devs.size(); ++od) {
             if (copies[od] == nullptr || (int) od == from) continue;
+            if (repl_defer != nullptr) {   // (two groups: the other one's layers are still to go to that card's queue)
+                repl_defer->push_back({copies[od] + at, stage, bytes, ev});
+                continue;
+            }
             Dev& o2 = devs[od];
             cudaSetDevice(o2.id);
             CK(cudaStreamWaitEvent(o2.st, ev, 0));
@@ -14990,7 +15064,7 @@ struct Model::Impl {
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
         finish(kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) (grp_off * kWin + r0) * win_rb() : nullptr);
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
@@ -15025,8 +15099,8 @@ struct Model::Impl {
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
-                        float* sn = l.c_snap + (size_t) snap * 2 * R * HD;
-                        float* rows = l.c_rows + (size_t) r0 * HD;
+                        float* sn = l.c_snap + (size_t) (grp_off * std::max(1, o.seqs) + snap) * 2 * R * HD;
+                        float* rows = l.c_rows + (size_t) (grp_off * 2 * kWin + r0) * HD;
                         CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
                         CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
                         CK(cudaMemcpyAsync(rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
@@ -15059,7 +15133,7 @@ struct Model::Impl {
                     fi.pdst = (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb();
                     fi.pdst_stride = (long long) ik_rb();
                     finish(d.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
-                    if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, fi.pdst, (size_t) g_first * ik_rb(),
+                    if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) (grp_off * kWin + r0) * ik_rb(), grp_off ? ks.ev_ik2 : ks.ev_ik, fi.pdst, (size_t) g_first * ik_rb(),
                                               (size_t) ng * ik_rb(), l.dev, err))
                         return false;
                 }
@@ -15121,7 +15195,7 @@ struct Model::Impl {
                 fc.pdst = (*A.ckv)[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(d.latent, ng, HD, HD, fc, s);
-                if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, fc.pdst, (size_t) g_first * ckv_rb(),
+                if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) (grp_off * kWin + r0) * ckv_rb(), grp_off ? sr.ev_ckv2 : sr.ev_ckv, fc.pdst, (size_t) g_first * ckv_rb(),
                                           (size_t) ng * ckv_rb(), l.dev, err))
                     return false;
                 if (wp.par && wp.nrow == 0 && mi == 0 && sr.remote) {   // the new rows for the other groups' readers
@@ -15299,8 +15373,8 @@ struct Model::Impl {
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
             const size_t per = (size_t) cols * (eg_rb + ehd / 32);
-            eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
-            uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
+            eg_finish(wp.grp < 0 ? *eg_win[(size_t) l.eg] : *pipe[wp.grp].eg[(size_t) l.eg]);   // (asked for when the window began)
+            uint8_t* src = wp.grp < 0 ? h_eg + (size_t) l.eg * eg_cap * per : pipe[wp.grp].h_eg + (size_t) l.eg * kWin * per;
             for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
                 CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * eg_rb, src + (size_t) t * per, (size_t) cols * eg_rb,
                                    cudaMemcpyHostToDevice, s));
@@ -15983,19 +16057,10 @@ struct Model::Impl {
         return step_runs(sv, tp, lens, T, false, err);
     }
 
-    // a multi step's verify windows (step_runs with drafts): each one's conversation, rows, first position
-    struct MRun {
-        int seq = 0, r0 = 0, n = 0;
-        int64_t p0 = 0;
-        bool open = false;   // (its verdict not taken yet: verify_multi)
-    };
     std::vector<MRun> mruns;
+    int mruns_grp = 0;   // (the group they are of: whose backups and taps verify_multi reads)
 
-    // n conversations' runs of rows through the model together: run i is conversation sv[i]'s tokens toks[i][0 ..
-    // lens[i]) at its next positions, its rows after the runs before it.  A run of one is step_multi's row; with
-    // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
-    // rows it keeps), without it every row seeds its conversation's drafter rings here (Project Maya #611)
-    bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+    bool runs_ok(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
         if (sqs.empty()) {
             err = "one conversation (no --parallel)";
             return false;
@@ -16030,14 +16095,19 @@ struct Model::Impl {
                 return false;
             }
         }
-        seq_park();   // (every conversation's host state in sqs while the rows run)
-        WinPlan& wp = wplan;
+        return true;
+    }
+    // the runs' rows into wp and runs, their tokens after their conversations' (parked); the rows' tokens
+    std::vector<int> runs_rows(WinPlan& wp, std::vector<MRun>& runs, const int* sv, const int* const* toks, const int* lens,
+                               int n, bool spec) {
+        int T = 0;
+        for (int i = 0; i < n; ++i) T += lens[i];
         wp.nrow = T;
         std::vector<int> tk((size_t) T);
-        mruns.assign((size_t) n, MRun{});
+        runs.assign((size_t) n, MRun{});
         for (int i = 0, t = 0; i < n; ++i) {
             SeqState& q = sqs[(size_t) sv[i]];
-            MRun& r = mruns[(size_t) i];
+            MRun& r = runs[(size_t) i];
             r.seq = sv[i];
             r.r0 = t;
             r.n = lens[i];
@@ -16052,6 +16122,19 @@ struct Model::Impl {
                 q.ctoks.push_back(toks[i][j] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i][j]] : 0);   // (no picture's)
             }
         }
+        return tk;
+    }
+    // n conversations' runs of rows through the model together: run i is conversation sv[i]'s tokens toks[i][0 ..
+    // lens[i]) at its next positions, its rows after the runs before it.  A run of one is step_multi's row; with
+    // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
+    // rows it keeps), without it every row seeds its conversation's drafter rings here (Project Maya #611)
+    bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        if (!runs_ok(sv, toks, lens, n, spec, err)) return false;
+        seq_park();   // (every conversation's host state in sqs while the rows run)
+        WinPlan& wp = wplan;
+        const std::vector<int> tk = runs_rows(wp, mruns, sv, toks, lens, n, spec);
+        const int T = wp.nrow;
+        mruns_grp = 0;
         bool ok = true;
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
@@ -16116,6 +16199,245 @@ struct Model::Impl {
         return ok;
     }
 
+    // ---- two groups of conversations (see PipeG).  Group k's round: pipe_begin (its rows through the first card's
+    // layers), pipe_push (through the second's, and the head), pipe_wait (the second card done: verify_multi for each run,
+    // then its conversations' drafts).  The caller's order, a and b the groups:
+    //   begin(a) push(a) begin(b) | wait(a) verdicts(a) drafts(a) push(b) begin(a) | wait(b) ... push(a) begin(b) | ...
+    // so group a's verdicts and drafts come before b's layers on the second card, and between begin(k) and wait(k)
+    // nothing else may touch k's conversations.  The rows are step_runs' verify windows, the same kernels in the same order.
+    int tap_row0() const { return grp_off == 0 ? 0 : tap_cap; }
+    // before the buffers: whether two groups can run here (asked for, two cards each with its own layers)
+    bool two_groups_asked() const {
+        const char* e = std::getenv("STRATA_DS4_TWO_GROUPS");
+        return e != nullptr && std::atoi(e) > 0 && o.seqs > 1;
+    }
+    void pipe_setup() {
+        two_groups = false;
+        if (!two_groups_asked()) return;
+        int cut = 0;
+        while (cut < g.nl && L[(size_t) cut].dev == 0) ++cut;
+        const char* why = nullptr;
+        if (devs.size() != 2 || par) why = "it takes two cards, each with its own layers";
+        else if (sync_decode || g.n_mtp == 0) why = "it takes the async decode path and the drafter";
+        else if (cut == 0 || cut == g.nl || head_dev != 1) why = "the first layers must be on the first card, the rest on the second";
+        else if (2 * cut + g.n_mtp + (g.nl - cut) > kRing) why = "too many layers on the first card for the routing requests' ring";
+        for (int il = 0; il < (int) L.size() && why == nullptr; ++il)
+            if (L[(size_t) il].nm != 1 || L[(size_t) il].dev != (il < cut ? 0 : 1)) why = "each card's layers must be in one run";
+        if (why != nullptr) {
+            std::fprintf(stderr, "ds4: STRATA_DS4_TWO_GROUPS is off: %s\n", why);
+            return;
+        }
+        pipe_cut = cut;
+        two_groups = true;
+    }
+    bool pipe_buffers(std::string& err) {
+        if (!two_groups) return true;
+        const size_t per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
+        for (PipeG& G : pipe) {
+            if (!halloc(G.h_emb, (size_t) kWin * g.dim, err) || !halloc(G.bounce, bounce_bytes(), err) ||
+                !halloc(G.h_eg, (size_t) std::max(1, pk.eg_layers) * kWin * per + 64, err))
+                return false;
+            CK(cudaSetDevice(devs[0].id));
+            CK(cudaEventCreateWithFlags(&G.ev_out, cudaEventDisableTiming));
+            for (int li = 0; li < pk.eg_layers; ++li) G.eg.emplace_back(new EgBatch());
+        }
+        return true;
+    }
+    struct PipeScope {   // (layer() and tap() for group k, back to the usual window as it ends)
+        Impl& m;
+        PipeScope(Impl& i, int k, bool first) : m(i) {
+            m.grp_off = k;
+            m.spec_win = true;
+            m.prof_window = false;
+            m.repl_defer = first ? &m.pipe[k].defer : nullptr;
+        }
+        ~PipeScope() {
+            m.grp_off = 0;
+            m.spec_win = false;
+            m.repl_defer = nullptr;
+        }
+    };
+    // group k's rows on the host (parked): their Engram rows asked for, the window planned
+    void pipe_rows(int k, const int* sv, const int* const* toks, const int* lens, int n) {
+        PipeG& G = pipe[k];
+        WinPlan& wp = G.wp;
+        wp = WinPlan{};
+        wp.grp = k;
+        const std::vector<int> tk = runs_rows(wp, G.runs, sv, toks, lens, n, true);
+        G.T = wp.nrow;
+        const int D = g.dim;
+        const size_t per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
+        for (int li = 0; li < pk.eg_layers; ++li)
+            eg_issue(0, G.T, li, G.h_eg + (size_t) li * kWin * per, *G.eg[(size_t) li], &wp);
+        for (int t = 0; t < G.T; ++t)
+            std::memcpy(G.h_emb + (size_t) t * D, embed_pinned + (size_t) tk[(size_t) t] * D, (size_t) D * 2);
+        plan_window(0, G.T, wp, false);
+        G.defer.clear();
+        G.stage = 1;
+    }
+    void pipe_hand(PipeG& G, Dev& d, bool put, void** dv, uint8_t** hv, size_t* nb) const {
+        const Xfer x = hand_xfer(G.bounce, d, G.T, put);
+        for (int i = 0; i < 4; ++i) {
+            dv[i] = put ? (void*) x.src[i] : x.dst[i];
+            hv[i] = put ? (uint8_t*) x.dst[i] : (uint8_t*) x.src[i];
+            nb[i] = x.bytes[i];
+        }
+    }
+    bool pipe_layer(int k, int il, std::string& err) {
+        PipeG& G = pipe[k];
+        PipeScope in(*this, k, il < pipe_cut);
+        G.wp.seq[il] = issue_seq(il);
+        return tap(devs[(size_t) L[(size_t) il].dev], il, G.T, err) && layer(L[(size_t) il], 0, 0, G.T, G.wp, err);
+    }
+    bool pipe_first_open(int k, std::string& err) {   // the embedding rows
+        PipeG& G = pipe[k];
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
+        CK(emb_upload(d.emb_rows, G.h_emb, (size_t) G.T * g.dim * 2, d.st));
+        embed(d.emb_rows, G.T, d.h, g.dim, g.hc, d.st);
+        init_pre(d.pre, G.T, d.st);
+        return true;
+    }
+    bool pipe_first_close(int k, std::string& err) {   // the first card's result to the host
+        PipeG& G = pipe[k];
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
+        void* dv[4];
+        uint8_t* hv[4];
+        size_t nb[4];
+        pipe_hand(G, d, true, dv, hv, nb);
+        for (int i = 0; i < 4; ++i) CK(cudaMemcpyAsync(hv[i], dv[i], nb[i], cudaMemcpyDeviceToHost, d.st));
+        CK(cudaEventRecord(G.ev_out, d.st));
+        return true;
+    }
+    bool pipe_second_open(int k, std::string& err) {   // ... and to the second card, with the sources' new rows
+        PipeG& G = pipe[k];
+        Dev& d = devs[1];
+        cudaSetDevice(d.id);
+        CK(cudaStreamWaitEvent(d.st, G.ev_out, 0));
+        void* dv[4];
+        uint8_t* hv[4];
+        size_t nb[4];
+        pipe_hand(G, d, false, dv, hv, nb);
+        for (int i = 0; i < 4; ++i) CK(cudaMemcpyAsync(dv[i], hv[i], nb[i], cudaMemcpyHostToDevice, d.st));
+        for (const Repl& r : G.defer) {
+            CK(cudaStreamWaitEvent(d.st, r.ev, 0));
+            CK(cudaMemcpyAsync(r.dst, r.src, r.bytes, cudaMemcpyHostToDevice, d.st));
+        }
+        return true;
+    }
+    bool pipe_second_close(int k, std::string& err) {   // the head
+        n_logits = pipe[k].T;
+        logits_all = false;
+        pipe[k].stage = 2;
+        return head_rows_dev(head_dev, pipe[k].T, err);
+    }
+    bool pipe_begin(int k, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
+        return pipe_go(-1, k, sv, toks, lens, n, err);
+    }
+    bool pipe_push(int k, std::string& err) { return pipe_go(k, -1, nullptr, nullptr, nullptr, 0, err); }
+    // group kp to the second card and group kb to the first (either one -1: only the other), a layer of each in turn: both
+    // cards have work from the start, where one group's whole queueing (3 to 4 ms) would leave the other's card waiting
+    bool pipe_go(int kp, int kb, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
+        if (!two_groups || kp > 1 || kb > 1 || (kp < 0 && kb < 0) || kp == kb) {
+            err = "two groups: no such group";
+            return false;
+        }
+        if (kp >= 0 && (pipe[kp].stage != 1 || pipe[1 - kp].stage == 2)) {
+            err = "two groups: not this one's turn on the second card";
+            return false;
+        }
+        if (kb >= 0) {
+            const PipeG& O = pipe[1 - kb];   // (the other one)
+            if (pipe[kb].stage != 0 || (O.stage == 1 && kp < 0)) {
+                err = "two groups: not this one's turn to begin";
+                return false;
+            }
+            if (!runs_ok(sv, toks, lens, n, true, err)) return false;
+            for (const MRun& r : O.runs)
+                for (int i = 0; i < n && O.stage != 0; ++i)
+                    if (r.seq == sv[i]) {
+                        err = "conversation " + std::to_string(sv[i]) + " in both groups";
+                        return false;
+                    }
+        }
+        const double t0 = now_ms();
+        seq_park();   // (attn_core reads each conversation's buffers from sqs)
+        const bool ok = pipe_queue(kp, kb, sv, toks, lens, n, err);
+        seq_unpark();
+        st.layer_ms += now_ms() - t0;
+        return ok;
+    }
+    bool pipe_queue(int kp, int kb, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
+        int b = pipe_cut, a = 0;   // the next layer of kp, of kb
+        const int be = kp >= 0 ? g.nl : b, ae = kb >= 0 ? pipe_cut : 0;
+        if (kp >= 0) {
+            if (!pipe_second_open(kp, err)) return false;
+            for (int i = 0; i < 2 && b < be; ++i)   // (its card's work while the host gets kb's rows)
+                if (!pipe_layer(kp, b++, err)) return false;
+        }
+        if (kb >= 0) {
+            pipe_rows(kb, sv, toks, lens, n);
+            if (!pipe_first_open(kb, err)) return false;
+        }
+        while (a < ae || b < be) {
+            if (a < ae && !pipe_layer(kb, a++, err)) return false;
+            if (a == ae && kb >= 0 && pipe[kb].T > 0 && ae > 0) {
+                if (!pipe_first_close(kb, err)) return false;
+                ++a;   // (closed once)
+            }
+            if (b < be && !pipe_layer(kp, b++, err)) return false;
+            if (b == be && kp >= 0 && pipe[kp].stage == 1 && !pipe_second_close(kp, err)) return false;
+        }
+        return true;
+    }
+    void pipe_reset() {
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+        }
+        seq_park();
+        for (PipeG& G : pipe) {
+            for (auto& b : G.eg)
+                if (b->live) eg_finish(*b);
+            for (const MRun& r : G.runs) {
+                if (G.stage == 0) break;
+                SeqState& q = sqs[(size_t) r.seq];
+                if ((int64_t) q.toks.size() > q.pos) q.toks.resize((size_t) q.pos);
+                if ((int64_t) q.ctoks.size() > q.pos) q.ctoks.resize((size_t) q.pos);
+            }
+            G.stage = 0;
+        }
+        seq_unpark();
+    }
+    bool pipe_wait(int k, std::string& err) {
+        if (!two_groups || k < 0 || k > 1 || pipe[k].stage != 2) {
+            err = "two groups: this one is not on the second card";
+            return false;
+        }
+        PipeG& G = pipe[k];
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        const double th = now_ms();
+        const cudaError_t se = cudaStreamSynchronize(d.st);
+        st.head_ms += now_ms() - th;
+        if (se != cudaSuccess) {
+            err = std::string("two groups: ") + cudaGetErrorString(se);
+            return false;
+        }
+        seq_park();
+        for (const MRun& r : G.runs) sqs[(size_t) r.seq].pos += r.n;
+        seq_unpark();
+        eg_stats();
+        st.tokens += G.T;
+        cache_tick(G.T);
+        mruns = G.runs;
+        mruns_grp = k;
+        mrows.assign(G.wp.rseq, G.wp.rseq + G.T);
+        G.stage = 0;
+        return true;
+    }
+
     // run i of the last step_runs with drafts: [y, drafts] at its conversation's positions p0 .. - verify()'s verdict
     // over its rows (the penalties over its conversation's tokens), the conversation back to what it kept (its ring
     // rows from the backups at its rows, its compressors from its snapshot and its kept rows) and its drafter rings
@@ -16133,6 +16455,11 @@ struct Model::Impl {
             return false;
         }
         r.open = false;
+        grp_off = mruns_grp;
+        struct Back {
+            int& v;
+            ~Back() { v = 0; }
+        } back{grp_off};
         seq_park();
         SeqState& q = sqs[(size_t) r.seq];
         Dev& hd = devs[(size_t) head_dev];
@@ -16196,7 +16523,7 @@ struct Model::Impl {
         bool ok = true;
         if (g.n_mtp > 0) {
             seq_point(r.seq, true);
-            ok = seed_drafter(r.p0, m + 1, r.r0, err);
+            ok = seed_drafter(r.p0, m + 1, tap_row0() + r.r0, err);
             seq_point(sq_bound, true);
         }
         seq_unpark();
@@ -16222,7 +16549,7 @@ struct Model::Impl {
                     Layer& l = member(L[(size_t) il], mi);
                     Dev& d = devs[(size_t) l.dev];
                     const size_t k = (size_t) sq_base[(size_t) il] + (size_t) mi;
-                    uint8_t* bak = l.ring_bak + (size_t) r.r0 * win_rb();
+                    uint8_t* bak = l.ring_bak + (size_t) (grp_off * kWin + r.r0) * win_rb();
                     RingBatch& b = rb[(size_t) l.dev];
                     if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
                         cudaSetDevice(d.id);
@@ -16233,8 +16560,8 @@ struct Model::Impl {
                     }
                     if (l.c_snap == nullptr) continue;
                     const int R = l.ratio;
-                    const float* sn = l.c_snap + (size_t) i * 2 * R * g.hd;   // (run i's snapshot: attn_core's snap)
-                    const float* rows = l.c_rows + (size_t) r.r0 * g.hd;
+                    const float* sn = l.c_snap + (size_t) (grp_off * std::max(1, o.seqs) + i) * 2 * R * g.hd;   // (run i's snapshot: attn_core's snap)
+                    const float* rows = l.c_rows + (size_t) (grp_off * 2 * kWin + r.r0) * g.hd;
                     const size_t ns = (size_t) R * g.hd * 4;
                     cudaSetDevice(d.id);
                     cudaMemcpyAsync(q.c_kv[k], sn, ns, cudaMemcpyDeviceToDevice, d.st);
@@ -16505,6 +16832,16 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
     return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
 }
 int Model::verify_max() const { return kWin; }
+bool Model::two_groups() const { return p_->two_groups; }
+bool Model::pipe_begin(int k, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
+    return p_->pipe_begin(k, seqs, toks, lens, n, err);
+}
+bool Model::pipe_push(int k, std::string& err) { return p_->pipe_push(k, err); }
+bool Model::pipe_push_begin(int kp, int kb, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
+    return p_->pipe_go(kp, kb, seqs, toks, lens, n, err);
+}
+bool Model::pipe_wait(int k, std::string& err) { return p_->pipe_wait(k, err); }
+void Model::pipe_reset() { p_->pipe_reset(); }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
 void Model::mark(bool shared) { p_->mark(shared); }
