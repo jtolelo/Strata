@@ -6361,7 +6361,8 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
-        self.wrap_up = qwen4_dialect.REASONING_WRAP_UP if family == "qwen4" else None
+        # (DeepSeek-V4.1's template, like Qwen4's, writes the reasoning + </think> + the answer with no line break around the tag)
+        self.wrap_up = qwen4_dialect.REASONING_WRAP_UP if family in ("qwen4", "deepseek41") else None
         if family == "hy4-flash":
             # hy4-flash writes `<think:TK>` and `<tool_call:TK>NAME<arg_key:TK>...`, and TK is set by the TEMPLATE
             # (`{%- set HYTK = ':6124c78e' %}`) rather than by the grammar - so it is read from the template

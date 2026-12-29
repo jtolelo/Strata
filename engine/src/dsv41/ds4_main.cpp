@@ -484,6 +484,7 @@ struct Req {
     // (-1: the whole context, which the engine caps at its window; 0: none)
     int pen_n = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+    strata::ds4::sched::Hold hold;   // hold=N:ID: the thinking budget
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
 };
@@ -631,6 +632,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_repeat") r.pen_repeat = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
+        else if (k == "hold") r.hold = strata::ds4::sched::Hold::parse(v.c_str());
         else if (k == "rid") r.rid = std::atoll(v.c_str());
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
@@ -640,9 +642,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
-        std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
+        std::printf("READY %lld stop hold holdb multi=%d\n", (long long) m.max_context(), m.seq_count());
     else
-        std::printf("READY %lld stop\n", (long long) m.max_context());
+        std::printf("READY %lld stop hold\n", (long long) m.max_context());
     std::fflush(stdout);
     std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
     Lines in;
@@ -1605,9 +1607,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 finish = "length";
                 break;
             }
+            if (r.hold.reached(tok, produced)) {
+                finish = "hold";
+                break;
+            }
             if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
-                const int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
+                const int room = (int) std::min<long long>(r.hold.cap(limit) - produced, m.max_context() - m.pos());
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
@@ -1796,6 +1802,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.done = true;
                     break;
                 }
+                if (a.r.hold.reached(a.tok, a.produced)) {
+                    a.finish = "hold";
+                    a.done = true;
+                    break;
+                }
                 if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
                     a.done = true;
                     break;
@@ -1824,7 +1835,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<strata::ds4::sched::SpecSlotInfo> iso_info(need.size());
             for (size_t i = 0; i < need.size(); ++i) {
                 const Act& a = *need[i];
-                const int raw_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                const int raw_r = (int) std::min<long long>(a.r.hold.cap(a.limit) - a.produced, m.max_context() - m.seq_pos(a.seq));
                 iso_info[i].want_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                 iso_info[i].room = std::max(1, raw_r);
             }
@@ -1889,7 +1900,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         const auto run_single = [&](Act& a) {
             bind(a.seq);
-            const int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.pos());
+            const int room = (int) std::min<long long>(a.r.hold.cap(a.limit) - a.produced, m.max_context() - m.pos());
             penalties(a.r);
             int off = 0, acc = 0;
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
@@ -1928,7 +1939,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (spec_iso.enabled && m.draft_block() > 0) {
                 for (int i = 0; i < nn; ++i) {
                     const Act& a = *need[(size_t) i];
-                    const int base_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const int base_r = (int) std::min<long long>(a.r.hold.cap(a.limit) - a.produced, m.max_context() - m.seq_pos(a.seq));
                     const bool ws = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                     if (ws && base_r > 1) ++n_spec_b;
                 }
@@ -1949,7 +1960,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             for (int i = 0; i < nn; ++i) {
                 Act& a = *need[(size_t) i];
                 const bool want_spec = m.draft_block() > 0 && (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
-                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                int room = (int) std::min<long long>(a.r.hold.cap(a.limit) - a.produced, m.max_context() - m.seq_pos(a.seq));
                 const int slot_cap = (spec_iso.enabled && want_spec) ? spec_share_b : share;
                 room = std::max(1, std::min(room, (spec_iso.enabled && !want_spec) ? 1 : slot_cap));
                 rooms[(size_t) i] = room;

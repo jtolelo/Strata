@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <vector>
 
 namespace {
@@ -287,10 +288,33 @@ void test_runaway_detector() {
 
 }   // namespace
 
+// GEN hold=N:ID: a round never goes past the hold, and </think> written before it lifts it
+void test_hold() {
+    using strata::ds4::sched::Hold;
+    Hold h = Hold::parse("5:9");
+    CHECK(h.at == 5 && h.id == 9, "hold=5:9 read");
+    for (const char* bad : {"", "5", "5:", ":9", "0:9", "-1:9", "5:-1", "5:9x", "x:9", "5:99999999999"})
+        CHECK(Hold::parse(bad).at == 0, "a malformed hold is none");
+    CHECK(h.cap(100) == 5 && h.cap(3) == 3, "the hold caps the answer, a shorter limit stays");
+    CHECK(!h.reached(1, 4) && h.reached(1, 5), "ends at its 5th token");
+    CHECK(!h.reached(9, 5) && h.cap(100) == 100, "</think> as the 5th token: the thinking is over, no hold");
+    CHECK(!h.reached(1, 6), "no hold after </think>");
+    Hold none;
+    CHECK(!none.reached(-1, 1000) && none.cap(7) == 7, "no hold: nothing changes");
+    // rounds of any size up to the room left write exactly N tokens
+    for (int step = 1; step <= 6; ++step) {
+        Hold g = Hold::parse("17:9");
+        long long produced = 1;
+        while (!g.reached(1, produced)) produced += std::min<long long>(step, g.cap(1000) - produced);
+        CHECK(produced == 17, "rounds end exactly at the hold");
+    }
+}
+
 int main() {
     test_prefill_decode_interleave();
     test_mixed_spec_isolation();
     test_runaway_detector();
+    test_hold();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_sched_test: %d FAILURES\n", g_fail);
         return 1;

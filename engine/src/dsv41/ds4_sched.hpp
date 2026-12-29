@@ -467,4 +467,33 @@ struct RunawayDetector {
 static_assert(sizeof(RunawayDetector) <= 2048,
               "RunawayDetector must stay stack-resident within 2 KiB per-slot budget");
 
+// GEN hold=N:ID (the server's thinking budget): the answer ends after its N-th token, DONE "hold", unless token ID
+// (</think>) came first.  No round goes past the hold, so the state then holds the tokens written but the last one, and
+// the next prompt - those and what closes the thinking - continues it in place.  (A STOP came a token or more too late:
+// the state was past the cut, went back to the prompt's end, and the whole thinking was read again.)
+struct Hold {
+    long long at = 0;   // 0: none (or over: ID was written)
+    int id = -1;
+    // "N:ID" with N > 0 and ID >= 0; anything else: no hold
+    static Hold parse(const char* v) {
+        Hold h;
+        char* e = nullptr;
+        const long long n = std::strtoll(v, &e, 10);
+        if (e == v || *e != ':' || n <= 0) return h;
+        const char* q = e + 1;
+        const long long t = std::strtoll(q, &e, 10);
+        if (e == q || *e != 0 || t < 0 || t > 0x7fffffff) return h;
+        h.at = n;
+        h.id = (int) t;
+        return h;
+    }
+    // the most tokens the answer may have for now
+    long long cap(long long limit) const { return at > 0 && at < limit ? at : limit; }
+    // token tok written, the produced-th of the answer: true where the answer ends at the hold
+    bool reached(int tok, long long produced) {
+        if (at > 0 && tok == id) at = 0;
+        return at > 0 && produced >= at;
+    }
+};
+
 }   // namespace strata::ds4::sched
