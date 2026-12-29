@@ -2856,6 +2856,112 @@ int check_multi(strata::ds4::Model& m, const std::vector<int>& ids, int n) {
                     ms_spec > 0 ? 1000.0 * steps * N / ms_spec : 0.0, ms_spec > 0 ? ms_together / ms_spec : 0.0,
                     ms_spec > 0 ? ms_spec_alone / ms_spec : 0.0);
     }
+    if (m.two_groups()) {   // ... and as two groups, one on each card at a time: conversation i in group i % 2
+        std::vector<std::vector<int>> out((size_t) N);
+        for (int i = 0; i < N; ++i) {
+            if (!prompt(i)) {
+                std::fprintf(stderr, "multi check: %s\n", err.c_str());
+                return 1;
+            }
+            out[(size_t) i].push_back(m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0));
+        }
+        std::vector<int> run[2];                       // each group's conversations in this round
+        std::vector<std::vector<int>> rows_of[2];      // and their tokens: the last one and the drafts
+        long long rounds = 0;
+        double t_wait = 0, t_draft = 0, t_queue = 0;
+        const auto drafts_of = [&](int k) -> bool {
+            const double t = now_ms();
+            run[k].clear();
+            rows_of[k].clear();
+            for (int i = k; i < N; i += 2)
+                if ((int) out[(size_t) i].size() < n) run[k].push_back(i);
+            std::vector<int> dsv, dys;
+            const int share = m.verify_max() / std::max<int>(1, (int) run[k].size());
+            for (int c : run[k]) {
+                rows_of[k].push_back({out[(size_t) c].back()});
+                dsv.push_back(c);
+                dys.push_back(out[(size_t) c].back());
+            }
+            std::vector<std::vector<int>> d(dsv.size());
+            std::vector<std::vector<float>> cf(dsv.size());
+            if (dsv.size() > 1 && m.can_draft_multi(dsv.data(), (int) dsv.size())) {
+                if (!m.draft_multi(dsv.data(), dys.data(), (int) dsv.size(), d, cf, err)) return false;
+            } else
+                for (size_t j = 0; j < dsv.size(); ++j) {
+                    m.seq_bind(dsv[j]);
+                    if (!m.draft(dys[j], d[j], cf[j], err)) return false;
+                }
+            for (size_t j = 0; j < dsv.size(); ++j) {
+                const int room = std::min(share, n - (int) out[(size_t) dsv[j]].size());
+                for (int x = 0; x < (int) d[j].size() && x < room - 1; ++x) rows_of[k][j].push_back(d[j][(size_t) x]);
+            }
+            t_draft += now_ms() - t;
+            return true;
+        };
+        const auto begin = [&](int k) -> bool {
+            if (run[k].empty()) return true;
+            const double t = now_ms();
+            std::vector<const int*> tp;
+            std::vector<int> lens;
+            for (const auto& r : rows_of[k]) tp.push_back(r.data()), lens.push_back((int) r.size());
+            const bool ok = m.pipe_begin(k, run[k].data(), tp.data(), lens.data(), (int) run[k].size(), err);
+            t_queue += now_ms() - t;
+            return ok;
+        };
+        const auto push = [&](int k) -> bool {
+            const double t = now_ms();
+            const bool ok = run[k].empty() || m.pipe_push(k, err);
+            t_queue += now_ms() - t;
+            return ok;
+        };
+        const auto take = [&](int k) -> bool {
+            if (run[k].empty()) return true;
+            const double t = now_ms();
+            if (!m.pipe_wait(k, err)) return false;
+            t_wait += now_ms() - t;
+            for (size_t j = 0; j < run[k].size(); ++j) {
+                std::vector<int> d(rows_of[k][j].begin() + 1, rows_of[k][j].end());
+                int acc = 0, next = -1;
+                if (!m.verify_multi((int) j, d, 0.0f, 1.0f, 0, 0.0f, 0, 0, acc, next, err)) return false;
+                std::vector<int>& got = out[(size_t) run[k][j]];
+                got.insert(got.end(), d.begin(), d.begin() + acc);
+                got.push_back(next);
+            }
+            ++rounds;
+            return true;
+        };
+        const double t0 = now_ms();
+        bool ok = drafts_of(0) && drafts_of(1) && begin(0) && push(0) && begin(1);
+        double ms_both = 0;        // while both groups run: the server fills the groups again, this check does not
+        long long tok_both = 0;
+        for (int k = 0; ok && (!run[0].empty() || !run[1].empty()); k ^= 1) {
+            ok = take(k) && drafts_of(k) && push(k ^ 1) && begin(k);
+            if (!run[0].empty() && !run[1].empty()) {
+                ms_both = now_ms() - t0;
+                tok_both = 0;
+                for (const auto& v : out) tok_both += (long long) v.size() - 1;
+            }
+        }
+        if (!ok) {
+            std::fprintf(stderr, "multi check, two groups: %s\n", err.c_str());
+            return 1;
+        }
+        const double ms = now_ms() - t0;
+        bool same_all = true;
+        for (int i = 0; i < N; ++i) {
+            size_t d = 0;
+            while (d < alone[(size_t) i].size() && alone[(size_t) i][d] == out[(size_t) i][d]) ++d;
+            const bool same = d == alone[(size_t) i].size();
+            same_all = same_all && same;
+            if (!same) std::printf("multi check: conversation %d in two groups: differs from token %zu on\n", i, d);
+        }
+        spec_same = spec_same && same_all;
+        std::printf("multi check: %d conversations x %d tokens in two groups: tokens the same: %s; %lld rounds of a group; "
+                    "%.2f tok/s in all (x%.2f over alone with the drafter), %.2f while both groups ran; the host: queueing %.1f ms a round, waiting %.1f, drafts %.1f\n",
+                    N, n, same_all ? "yes" : "NO", rounds, 1000.0 * steps * N / ms, ms_spec_alone / ms,
+                    ms_both > 0 ? 1000.0 * (double) tok_both / ms_both : 0.0,
+                    t_queue / (double) std::max(1LL, rounds), t_wait / (double) std::max(1LL, rounds), t_draft / (double) std::max(1LL, rounds));
+    }
     return tokens_same && spec_same && same_rows == rows ? 0 : 1;
 }
 

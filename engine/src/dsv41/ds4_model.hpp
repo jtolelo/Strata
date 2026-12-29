@@ -236,6 +236,13 @@ public:
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
     int verify_max() const;   // the rows a window or a multi step takes at most
+    /// Two groups of conversations, one on each card at a time (STRATA_DS4_TWO_GROUPS=1, two cards each with its own
+    /// layers; false: not here).  Group k's runs as step_multi_spec's; then pipe_push(k), pipe_wait(k) and verify_multi for
+    /// each run.  The order that keeps both cards busy: Impl::pipe_begin.
+    bool two_groups() const;
+    bool pipe_begin(int k, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    bool pipe_push(int k, std::string& err);
+    bool pipe_wait(int k, std::string& err);
 
     void reset();
     /// The post-prompt cache settle run on a thread of its own while the server waits for its next request (WP-8's option 1):
