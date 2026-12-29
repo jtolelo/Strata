@@ -8800,7 +8800,9 @@ struct Model::Impl {
             }
         }
         const double t0 = now_ms();
-        Dev& d = devs[0];
+        // (two groups of conversations: the first card is full to the reserve, the second has the room - and keeps the tower)
+        const bool on_second = two_groups_asked() && devs.size() == 2;
+        Dev& d = devs[on_second ? 1 : 0];
         // the tower's tensors as BF16: the checkpoint's own, or a GGUF's mmproj (F32 norms / biases / marker rows, which
         // came from BF16, converted back exactly; mlp.w1 as the two files' gate and up, the halves of its rows)
         auto read = [this](const std::string& n, std::vector<int64_t>& shape, void* dst) {
@@ -8826,7 +8828,7 @@ struct Model::Impl {
         const bool use_cpu = o.vision_mode == "cpu" ||
                              (o.vision_mode != "gpu" && !integ && d.total < (22ull << 30));
         // lazy: the reserve every GPU keeps free is what the tower takes its graphics memory from for a picture turn
-        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ ? o.reserve_mib : -1;
+        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ && !on_second ? o.reserve_mib : -1;
         if (!vt.load(vg, d.id, read, err, lazy_reserve, use_cpu)) return false;
         if (vt.lazy())
             vt.set_lender([this](size_t bytes, uint8_t*& base, std::string& e) { return vision_lend(bytes, base, e); },
@@ -8847,7 +8849,7 @@ struct Model::Impl {
                          (double) vt.device_bytes() / (1 << 20),
                          use_cpu ? " (0 VRAM)" : (vt.lazy() ? " (in host memory between pictures)" : ""),
                          vt.max_patches(), (now_ms() - t0) / 1000.0);
-        if (!use_cpu && o.vision_lazy && !vt.lazy())
+        if (!use_cpu && o.vision_lazy && !vt.lazy() && !on_second)
             std::fprintf(stderr, "ds4: the picture tower stays on the card (%.0f MiB): %s\n", (double) vt.device_bytes() / (1 << 20),
                          gpu_integrated(d.id) ? "this GPU shares the PC's memory" : "--reserve-mib is too small to take it from");
         return true;

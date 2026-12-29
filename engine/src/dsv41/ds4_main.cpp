@@ -1703,6 +1703,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int seq = 0;
             double t1 = 0;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
+            long long g_rounds = 0, g_tokens = 0;   // (two groups: its rounds and their tokens)
             const char* finish = "length";
             bool cool = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
@@ -2093,8 +2094,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::vector<char> tried;
                 bool begun = false, pushed = false;
             } G[2];
+            // the most tokens a round first, then 0 | 1 2 | 3 4 | ... into the groups in turn: with three, the one whose drafts
+            // hold best is alone - a group alone has more rounds, and they are worth most there (100 and 136 tok/s measured)
+            const auto gain = [](const Act* a) { return a->g_rounds > 0 ? (double) a->g_tokens / (double) a->g_rounds : 1.0; };
+            std::vector<Act*> order;
             for (auto& ap : acts)
-                if (!ap->reading && !ap->done) (G[0].acts.size() <= G[1].acts.size() ? G[0] : G[1]).acts.push_back(ap.get());
+                if (!ap->reading && !ap->done) order.push_back(ap.get());
+            std::stable_sort(order.begin(), order.end(), [&](const Act* a, const Act* b) { return gain(a) > gain(b); });
+            for (size_t i = 0; i < order.size(); ++i) G[((i + 1) / 2) % 2].acts.push_back(order[i]);
             bool failed = false;
             const auto fail = [&] {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
@@ -2192,6 +2199,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.counter += (unsigned long long) acc + 1;
                     a.d_off += (long long) d.size();
                     a.d_acc += acc;
+                    ++a.g_rounds;
+                    a.g_tokens += acc + 1;
                     a.cool = g.tried[i] && d.empty();
                     a.got.assign(d.begin(), d.begin() + acc);
                     a.got.push_back(next);
@@ -2215,7 +2224,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             for (int k = 0;; k ^= 1) {
                 take(k);
                 ++turns;
-                const bool end = over() || turns / 2 >= most;
+                bool end = over() || turns / 2 >= most;
+                if (!end && order.size() > 2 && turns % 32 == 0)   // (another one is worth more alone: the groups made again)
+                    for (const Act* a : G[1].acts) end = end || gain(a) > 1.15 * gain(G[0].acts[0]);
                 if (!end) prepare(G[k]);
                 if (end) {
                     push(k ^ 1);
