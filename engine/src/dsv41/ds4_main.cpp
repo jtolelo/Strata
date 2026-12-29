@@ -1726,8 +1726,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             release(a);
         };
         // one round of the running requests: each writes its next token, the model makes the next ones (a plain step, its rounds with
-        // drafts alone, or one multi step for several)
-        const auto round_turn = [&]() {
+        // drafts alone, or one multi step for several).  False when the model did not run: a request alone writes the
+        // drafts its last round kept a turn each, and those turns are no rounds between two pieces of a prompt
+        const auto round_turn = [&]() -> bool {
         // each running request writes its next token; those whose next one the model must make go below
         std::vector<Act*> need;
         const long long n0 = busy_n;
@@ -1782,6 +1783,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::printf("%s\n", st.c_str());
         }
         std::fflush(stdout);
+        const bool model_ran = !need.empty();
         const auto& spec_iso = strata::ds4::sched::SpecIsolationCfg::get();
         const int vmax_all = std::max(1, m.verify_max());
         bool split_mixed_verify = false;
@@ -2009,6 +2011,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             }
         }
+        return model_ran;
         };
         // its prompt read: its first token picked, and it writes from the next turn on
         const auto start_answer = [&](Act& a) {
@@ -2184,8 +2187,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     read_turn_next(answering);
                     rounds = 0;
                 } else if (turn_choice == strata::ds4::sched::TurnChoice::kDecode) {
-                    round_turn();
-                    ++rounds;
+                    if (round_turn()) ++rounds;
                 }
                 settle();
             }, kTurn);
