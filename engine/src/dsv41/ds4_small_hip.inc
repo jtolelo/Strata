@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_lean_kernel(const float
         const int n = gridDim.x;
         smx[threadIdx.x] = threadIdx.x < n ? *(const volatile float*) (mixes + (size_t) t * 32 + threadIdx.x) : 0.0f;
         __syncwarp();
-        hc_split_body(smx, t, threadIdx.x, scale, base, hc, iters, hc_eps, pre, post, comb);
+        hc_split_body<true>(smx, t, threadIdx.x, scale, base, hc, iters, hc_eps, pre, post, comb);
     }
     if (threadIdx.x == 0) cnt[t] = 0u;
 }
