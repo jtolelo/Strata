@@ -133,9 +133,8 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_lean_kernel(const float* __r
     float r[5], ss = 0.0f;
 #pragma unroll
     for (int j = 0; j < 5; ++j) {
-        float a = 0.0f;
-#pragma unroll
-        for (int s = 0; s < 4; ++s) a = fmaf(mx[s], v[j][s], a);   // (the usual kernel's loop, fused by the compiler)
+        // the usual kernel's m0 h0 + m1 h1 + m2 h2 + m3 h3, as the compiler fuses it
+        const float a = fmaf(mx[3], v[j][3], fmaf(mx[2], v[j][2], fmaf(mx[0], v[j][0], mx[1] * v[j][1])));
         r[j] = a;
         ss = fmaf(a, a, ss);
     }
