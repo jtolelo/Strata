@@ -143,4 +143,23 @@ inline size_t pick(const std::vector<Cand>& slots, const std::vector<int>& promp
     return best;
 }
 
+// Where a kept conversation goes on in a prompt that left it at token c: the first run of 32 kept tokens past c found
+// again in the prompt past c (at most 64 places of the conversation are tried).  A message made shorter, longer or taken
+// out leaves such a run; another conversation behind the same start does not.  false: none.
+inline bool goes_on(const std::vector<int32_t>& kept, const std::vector<int>& prompt, size_t c, size_t* kept_at,
+                    size_t* prompt_at) {
+    constexpr size_t kRun = 32;
+    if (c >= prompt.size() || kept.size() < c + kRun) return false;
+    const size_t step = std::max(kRun, (kept.size() - c) / 64);
+    for (size_t k = c; k + kRun <= kept.size(); k += step) {
+        const auto it = std::search(prompt.begin() + (std::ptrdiff_t) c, prompt.end(), kept.begin() + (std::ptrdiff_t) k,
+                                    kept.begin() + (std::ptrdiff_t) (k + kRun));
+        if (it == prompt.end()) continue;
+        *kept_at = k;
+        *prompt_at = (size_t) (it - prompt.begin());
+        return true;
+    }
+    return false;
+}
+
 }  // namespace strata::ds4::slotmeta

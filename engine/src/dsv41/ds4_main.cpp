@@ -1247,6 +1247,32 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             else m.reset();
         }
         if (from == 0) held.clear();
+        // a long read although a conversation of the same start is held: one line in the log says where the prompt leaves it
+        // and where that conversation goes on in the prompt - positions only, never the text
+        if (r.ids.size() - from >= 4096) {
+            const std::vector<strata::ds4::slotmeta::PicRef> want = pic_refs(pics, r.ids.size());
+            const std::vector<int32_t>* near = nullptr;
+            size_t same_to = 0;
+            const char* where = "";
+            const auto look = [&](const std::vector<int32_t>& t, const std::vector<strata::ds4::slotmeta::PicRef>* tp,
+                                  const char* w) {
+                size_t n = 0;
+                while (n < t.size() && n < r.ids.size() && t[n] == r.ids[n]) ++n;
+                if (tp != nullptr) n = strata::ds4::slotmeta::pics_common(n, *tp, want);
+                if (n > same_to) near = &t, same_to = n, where = w;
+            };
+            for (const Slot& s : slots) look(s.tokens, &s.pics, "set aside");
+            for (int s = 0; s < m.seq_count(); ++s)
+                if (s != m.seq_bound()) look(m.seq_tokens(s), nullptr, "in another slot");
+            if (near != nullptr && same_to >= 1024) {
+                size_t ka = 0, pa = 0;
+                const bool on = strata::ds4::slotmeta::goes_on(*near, r.ids, same_to, &ka, &pa);
+                std::fprintf(stderr, "ds4 reuse:%s prompt of %zu tokens read from token %zu; the nearest conversation (%zu tokens, "
+                             "%s) is the same up to token %zu", tag.c_str(), r.ids.size(), from, near->size(), where, same_to);
+                if (on) std::fprintf(stderr, " and goes on in the prompt: its token %zu is there at %zu\n", ka, pa);
+                else std::fprintf(stderr, "%s\n", same_to == near->size() ? ", its end" : "; the rest of it is not in the prompt");
+            }
+        }
         if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
             std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
                         r.ids.size(), r.max_new, (long long) m.max_context());

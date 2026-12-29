@@ -55,6 +55,18 @@ int main() {
     grown.insert(grown.end(), {I, I, 11});
     CHECK(pick(with, grown, 0, &len, {{3, 3, 11}, {10, 2, 22}, {15, 2, 33}}) == 0 && len == t.size(),
           "a new picture in the new message: the whole conversation");
+    {   // where a kept conversation goes on in a prompt that left it
+        std::vector<int32_t> kept(3000);
+        for (size_t i = 0; i < kept.size(); ++i) kept[i] = (int32_t) (i * 7919 % 100003);
+        std::vector<int> cut(kept.begin(), kept.end());
+        cut.erase(cut.begin() + 500, cut.begin() + 900);   // (a message taken out)
+        size_t k = 0, q = 0;
+        CHECK(goes_on(kept, cut, 500, &k, &q) && k >= 900 && k - q == 400, "a part taken out: found again, that much earlier");
+        std::vector<int> other(kept.begin(), kept.begin() + 500);
+        for (int i = 0; i < 2000; ++i) other.push_back(200000 + i);
+        CHECK(!goes_on(kept, other, 500, &k, &q), "another conversation behind the same start: not found");
+        CHECK(!goes_on(kept, cut, cut.size(), &k, &q) && !goes_on(kept, cut, kept.size(), &k, &q), "at an end: nothing to find");
+    }
     std::printf(g_fail ? "FAILED: %d\n" : "ds4_slotmeta_test: ALL PASS\n", g_fail);
     return g_fail != 0;
 }
