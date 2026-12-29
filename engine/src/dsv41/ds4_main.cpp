@@ -372,21 +372,10 @@ struct CopyDrafter {
     }
     void record(int acc) { if (acc == 0) rest = 4; }
 } g_copy;
-// (tests: DS4_TUNE_FILE names a file of "conf cum copy min_len max_drafts ahead tag", read at every request)
-struct Tune { float conf = -1, cum = -1; int ahead = std::getenv("STRATA_DS4_AHEAD") ? std::atoi(std::getenv("STRATA_DS4_AHEAD")) : 0; } g_tune;   // (ahead: rows a window)
-static void tune_read() {
-    static const char* const f = std::getenv("DS4_TUNE_FILE");
-    if (f == nullptr) return;
-    if (std::FILE* t = std::fopen(f, "r")) {
-        int c = 0;
-        char tag[64] = "";
-        if (std::fscanf(t, "%f %f %d %d %d %d %63s", &g_tune.conf, &g_tune.cum, &c, &g_copy.min_len, &g_copy.max_drafts, &g_tune.ahead, tag) == 7) {
-            g_copy.enabled = c != 0;
-            g_copy.rest = 0;
-            g_round_tag = tag;
-        }
-        std::fclose(t);
-    }
+// Windows ahead (STRATA_DS4_AHEAD=N: N tokens a window, 8 at most; 0: off): serve()'s ahead_turn
+int ahead_rows() {
+    static const int n = std::getenv("STRATA_DS4_AHEAD") != nullptr ? std::min(8, std::atoi(std::getenv("STRATA_DS4_AHEAD"))) : 0;
+    return n;
 }
 
 // Adaptive backoff for DSpark on tight-VRAM cards (<=16 GiB): compares rolling ms/tok of speculative rounds
@@ -2005,8 +1994,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             penalties(a.r);
             int off = 0, acc = 0;
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
-            if (!round(m, a.tok, room, try_spec, g_tune.conf >= 0 ? g_tune.conf : a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, g_tune.cum >= 0 ? g_tune.cum : a.r.cum)) {
+            if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
+                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 a.finish = "cancel";
                 a.done = true;
@@ -2322,7 +2311,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             Act* ap = nullptr;
             for (auto& p : acts)
                 if (!p->reading && !p->done) ap = p.get();
-            const int w = std::min(8, g_tune.ahead);
+            const int w = ahead_rows();
             if (ap == nullptr || w < 2 || !g_copy.enabled || g_copy.rest > 0 || !ap->got.empty() || !(ap->r.spec < 0 ? spec : ap->r.spec != 0)) return 0;
             Act& a = *ap;
             bind(a.seq);
@@ -2498,8 +2487,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 busy_io = io_read_bytes();
             }
             if (a->reading) join_read(a.get());
-            tune_read();
-            if (g_round_log != nullptr) std::fflush(g_round_log);
             acts.push_back(std::move(a));
         };
         // the loop's events (ds4_evt.hpp, Project Maya #587), run one at a time on this thread: the reader's lines, then the
