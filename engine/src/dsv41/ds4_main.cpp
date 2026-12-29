@@ -1789,6 +1789,45 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                          acts.size() + 1, a.d_acc, a.d_off);
             release(a);
         };
+        // request a writes its next token, and with `several` the rest of its round too; true when the model must make the next
+        const auto write_tokens = [&](Act& a, bool several) -> bool {
+            for (;;) {
+                if (in.stopped(a.r.rid)) {
+                    a.finish = "cancel";
+                    a.done = true;
+                    return false;
+                }
+                std::printf("T %lld %d\n", a.r.rid, a.tok);
+                ++a.produced;
+                ++busy_n;
+                bool eos_tok = false;
+                for (int e : eos) eos_tok = eos_tok || a.tok == e;
+                if (eos_tok) {
+                    a.finish = "stop";
+                    a.done = true;
+                    return false;
+                }
+                // (a loop: it ends with the tokens the state already holds, as in the one-conversation loop above)
+                if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size()))
+                    a.limit = std::min(a.limit, a.produced + (long long) a.got.size());
+                if (a.r.hold.reached(a.tok, a.produced)) {
+                    a.finish = "hold";
+                    a.done = true;
+                    return false;
+                }
+                if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
+                    a.done = true;
+                    return false;
+                }
+                if (!a.got.empty()) {
+                    a.tok = a.got.back();
+                    a.got.pop_back();
+                    if (several) continue;
+                    return false;
+                }
+                return true;
+            }
+        };
         // one round of the running requests: each writes its next token, the model makes the next ones (a plain step, its rounds with
         // drafts alone, or one multi step for several).  False when the model did not run: a request alone writes the
         // drafts its last round kept a turn each, and those turns are no rounds between two pieces of a prompt
@@ -1806,43 +1845,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             Act& a = *ap;
             if (a.reading) continue;
             ++n_answer;
-            for (;;) {
-                if (in.stopped(a.r.rid)) {
-                    a.finish = "cancel";
-                    a.done = true;
-                    break;
-                }
-                std::printf("T %lld %d\n", a.r.rid, a.tok);
-                ++a.produced;
-                ++busy_n;
-                bool eos_tok = false;
-                for (int e : eos) eos_tok = eos_tok || a.tok == e;
-                if (eos_tok) {
-                    a.finish = "stop";
-                    a.done = true;
-                    break;
-                }
-                // (a loop: it ends with the tokens the state already holds, as in the one-conversation loop above)
-                if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size()))
-                    a.limit = std::min(a.limit, a.produced + (long long) a.got.size());
-                if (a.r.hold.reached(a.tok, a.produced)) {
-                    a.finish = "hold";
-                    a.done = true;
-                    break;
-                }
-                if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
-                    a.done = true;
-                    break;
-                }
-                if (!a.got.empty()) {
-                    a.tok = a.got.back();
-                    a.got.pop_back();
-                    if (several) continue;
-                    break;
-                }
-                need.push_back(&a);
-                break;
-            }
+            if (write_tokens(a, several)) need.push_back(&a);
         }
         if (busy_n / 8 != n0 / 8) {   // the Monitor's line, every 8 tokens of all of them
             std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
@@ -2080,6 +2083,148 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         return model_ran;
         };
+        // two groups of the running requests, one on each card at a time (Model::pipe_begin; STRATA_DS4_TWO_GROUPS=1): rounds
+        // until a line comes, a request ends or `most` rounds of each are done; then both groups are taken in, and every
+        // request is as after round_turn().  The rounds done
+        const auto pipe_turn = [&](int most) -> int {
+            struct Grp {
+                std::vector<Act*> acts, need;
+                std::vector<std::vector<int>> rows;   // each one's token and drafts
+                std::vector<char> tried;
+                bool begun = false, pushed = false;
+            } G[2];
+            for (auto& ap : acts)
+                if (!ap->reading && !ap->done) (G[0].acts.size() <= G[1].acts.size() ? G[0] : G[1]).acts.push_back(ap.get());
+            bool failed = false;
+            const auto fail = [&] {
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                failed = true;
+                m.pipe_reset();
+                for (Grp& g : G) {
+                    g.begun = g.pushed = false;
+                    for (Act* a : g.acts)
+                        if (!a->done) {
+                            a->finish = "cancel";
+                            a->done = true;
+                        }
+                }
+            };
+            const auto prepare = [&](Grp& g) {   // its tokens written, its drafts made
+                g.need.clear();
+                g.rows.clear();
+                const long long n0 = busy_n;
+                for (Act* a : g.acts)
+                    if (!a->done && write_tokens(*a, true)) g.need.push_back(a);
+                if (busy_n / 8 != n0 / 8) {
+                    std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
+                    st += " active=" + std::to_string(G[0].acts.size() + G[1].acts.size());
+                    std::printf("%s\n", st.c_str());
+                }
+                std::fflush(stdout);
+                const size_t nn = g.need.size();
+                g.tried.assign(nn, 0);
+                if (nn == 0) return;
+                const int share = std::max(1, m.verify_max() / (int) nn);
+                std::vector<int> room(nn, 1), dsv, dys;
+                std::vector<size_t> dix;
+                for (size_t i = 0; i < nn; ++i) {
+                    Act& a = *g.need[i];
+                    g.rows.push_back({a.tok});
+                    room[i] = std::max(1, (int) std::min<long long>(share, std::min<long long>(a.r.hold.cap(a.limit) - a.produced,
+                                                                                             m.max_context() - m.seq_pos(a.seq))));
+                    if (m.draft_block() <= 0 || !(a.r.spec < 0 ? spec : a.r.spec != 0) || a.cool || room[i] < 2) continue;
+                    g.tried[i] = 1;
+                    dsv.push_back(a.seq);
+                    dys.push_back(a.tok);
+                    dix.push_back(i);
+                }
+                std::vector<std::vector<int>> d(dsv.size());
+                std::vector<std::vector<float>> cf(dsv.size());
+                if (dsv.size() > 1 && m.can_draft_multi(dsv.data(), (int) dsv.size())) {
+                    if (!m.draft_multi(dsv.data(), dys.data(), (int) dsv.size(), d, cf, err)) return fail();
+                } else
+                    for (size_t j = 0; j < dsv.size(); ++j) {
+                        bind(dsv[j]);
+                        if (!m.draft(dys[j], d[j], cf[j], err)) return fail();
+                    }
+                for (size_t j = 0; j < dsv.size(); ++j) {   // (the same cut as round_turn's)
+                    const Act& a = *g.need[dix[j]];
+                    const float cmin = a.r.conf >= 0 ? a.r.conf : conf_min, cum_min = a.r.cum >= 0 ? a.r.cum : dspark_cum_default(m);
+                    float cum = 1.0f;
+                    for (int x = 0; x < (int) d[j].size() && x < room[dix[j]] - 1 && x < g_spec_depth && cf[j][(size_t) x] >= cmin &&
+                                    (cum *= cf[j][(size_t) x]) >= cum_min; ++x)
+                        g.rows[dix[j]].push_back(d[j][(size_t) x]);
+                }
+            };
+            const auto begin = [&](int k) {
+                Grp& g = G[k];
+                if (failed || g.need.empty()) return;
+                std::vector<const int*> tp;
+                std::vector<int> sv, lens;
+                for (size_t i = 0; i < g.need.size(); ++i) {
+                    sv.push_back(g.need[i]->seq);
+                    tp.push_back(g.rows[i].data());
+                    lens.push_back((int) g.rows[i].size());
+                }
+                if (!m.pipe_begin(k, sv.data(), tp.data(), lens.data(), (int) sv.size(), err)) return fail();
+                g.begun = true;
+            };
+            const auto push = [&](int k) {
+                if (failed || !G[k].begun) return;
+                if (!m.pipe_push(k, err)) return fail();
+                G[k].begun = false;
+                G[k].pushed = true;
+            };
+            const auto take = [&](int k) {   // its rows done: each one's verdict, its next tokens waiting to be written
+                Grp& g = G[k];
+                if (failed || !g.pushed) return;
+                if (!m.pipe_wait(k, err)) return fail();
+                g.pushed = false;
+                for (size_t i = 0; i < g.need.size(); ++i) {
+                    Act& a = *g.need[i];
+                    const std::vector<int> d(g.rows[i].begin() + 1, g.rows[i].end());
+                    penalties(a.r);
+                    int acc = 0, next = -1;
+                    if (!m.verify_multi((int) i, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, acc, next,
+                                        err))
+                        return fail();
+                    a.counter += (unsigned long long) acc + 1;
+                    a.d_off += (long long) d.size();
+                    a.d_acc += acc;
+                    a.cool = g.tried[i] && d.empty();
+                    a.got.assign(d.begin(), d.begin() + acc);
+                    a.got.push_back(next);
+                    std::reverse(a.got.begin(), a.got.end());
+                    a.tok = a.got.back();
+                    a.got.pop_back();
+                }
+            };
+            const auto over = [&] {
+                if (failed || lines_posted.load(std::memory_order_acquire) != lines_taken) return true;
+                for (auto& ap : acts)
+                    if (!ap->reading && (ap->done || in.stopped(ap->r.rid))) return true;
+                return false;
+            };
+            prepare(G[0]);
+            if (!failed) prepare(G[1]);
+            begin(0);
+            push(0);
+            begin(1);
+            int turns = 0;
+            for (int k = 0;; k ^= 1) {
+                take(k);
+                ++turns;
+                const bool end = over() || turns / 2 >= most;
+                if (!end) prepare(G[k]);
+                push(k ^ 1);
+                if (end) {
+                    take(k ^ 1);
+                    break;
+                }
+                begin(k);
+            }
+            return std::max(1, turns / 2);
+        };
         // its prompt read: its first token picked, and it writes from the next turn on
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
@@ -2253,7 +2398,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     read_turn_next(answering);
                     rounds = 0;
                 } else if (turn_choice == strata::ds4::sched::TurnChoice::kDecode) {
-                    if (round_turn()) ++rounds;
+                    int writing = 0;
+                    for (const auto& a : acts) writing += !a->reading && !a->done;
+                    if (m.two_groups() && writing > 1) rounds += pipe_turn(read_line.empty() ? 1 << 30 : std::max(1, read_rounds - rounds));
+                    else if (round_turn()) ++rounds;
                 }
                 settle();
             }, kTurn);

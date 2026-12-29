@@ -16352,6 +16352,25 @@ struct Model::Impl {
         st.layer_ms += now_ms() - t0;
         return hok;
     }
+    void pipe_reset() {
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+        }
+        seq_park();
+        for (PipeG& G : pipe) {
+            for (auto& b : G.eg)
+                if (b->live) eg_finish(*b);
+            for (const MRun& r : G.runs) {
+                if (G.stage == 0) break;
+                SeqState& q = sqs[(size_t) r.seq];
+                if ((int64_t) q.toks.size() > q.pos) q.toks.resize((size_t) q.pos);
+                if ((int64_t) q.ctoks.size() > q.pos) q.ctoks.resize((size_t) q.pos);
+            }
+            G.stage = 0;
+        }
+        seq_unpark();
+    }
     bool pipe_wait(int k, std::string& err) {
         if (!two_groups || k < 0 || k > 1 || pipe[k].stage != 2) {
             err = "two groups: this one is not on the second card";
@@ -16780,6 +16799,7 @@ bool Model::pipe_begin(int k, const int* seqs, const int* const* toks, const int
 }
 bool Model::pipe_push(int k, std::string& err) { return p_->pipe_push(k, err); }
 bool Model::pipe_wait(int k, std::string& err) { return p_->pipe_wait(k, err); }
+void Model::pipe_reset() { p_->pipe_reset(); }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
 void Model::mark(bool shared) { p_->mark(shared); }

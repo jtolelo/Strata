@@ -243,6 +243,7 @@ public:
     bool pipe_begin(int k, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
     bool pipe_push(int k, std::string& err);
     bool pipe_wait(int k, std::string& err);
+    void pipe_reset();   // after an error: both cards idle, the rows on their way forgotten
 
     void reset();
     /// The post-prompt cache settle run on a thread of its own while the server waits for its next request (WP-8's option 1):
