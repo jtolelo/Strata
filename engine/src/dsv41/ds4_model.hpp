@@ -245,6 +245,10 @@ public:
     /// pipe_push(kp) and pipe_begin(kb, ...) in one, a layer of each in turn: both cards have work sooner
     bool pipe_push_begin(int kp, int kb, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
     bool pipe_wait(int k, std::string& err);
+    /// One conversation can be in both groups: begun while its rows before are on their way, a run is its next rows.  Its
+    /// verify_multi keeps the run ahead when every draft was kept and the next token is that run's first, else drops it.
+    /// pipe_cancel(k): drops group k's run ahead, still on the first card.
+    bool pipe_cancel(int k, std::string& err);
     void pipe_reset();   // after an error: both cards idle, the rows on their way forgotten
 
     void reset();

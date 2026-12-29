@@ -16099,7 +16099,7 @@ struct Model::Impl {
     }
     // the runs' rows into wp and runs, their tokens after their conversations' (parked); the rows' tokens
     std::vector<int> runs_rows(WinPlan& wp, std::vector<MRun>& runs, const int* sv, const int* const* toks, const int* lens,
-                               int n, bool spec) {
+                               int n, bool spec, int ahead = 0) {
         int T = 0;
         for (int i = 0; i < n; ++i) T += lens[i];
         wp.nrow = T;
@@ -16111,13 +16111,13 @@ struct Model::Impl {
             r.seq = sv[i];
             r.r0 = t;
             r.n = lens[i];
-            r.p0 = q.pos;
+            r.p0 = q.pos + ahead;   // (ahead: rows of this conversation still on their way, pipe_go)
             r.open = spec;
             q.slot_held = false;
             for (int j = 0; j < lens[i]; ++j, ++t) {
                 tk[(size_t) t] = toks[i][j];
                 wp.rseq[t] = sv[i];
-                wp.rpos[t] = q.pos + j;
+                wp.rpos[t] = r.p0 + j;
                 q.toks.push_back(toks[i][j]);
                 q.ctoks.push_back(toks[i][j] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i][j]] : 0);   // (no picture's)
             }
@@ -16258,12 +16258,12 @@ struct Model::Impl {
         }
     };
     // group k's rows on the host (parked): their Engram rows asked for, the window planned
-    void pipe_rows(int k, const int* sv, const int* const* toks, const int* lens, int n) {
+    void pipe_rows(int k, const int* sv, const int* const* toks, const int* lens, int n, int ahead) {
         PipeG& G = pipe[k];
         WinPlan& wp = G.wp;
         wp = WinPlan{};
         wp.grp = k;
-        const std::vector<int> tk = runs_rows(wp, G.runs, sv, toks, lens, n, true);
+        const std::vector<int> tk = runs_rows(wp, G.runs, sv, toks, lens, n, true, ahead);
         G.T = wp.nrow;
         const int D = g.dim;
         const size_t per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
@@ -16347,6 +16347,7 @@ struct Model::Impl {
             err = "two groups: not this one's turn on the second card";
             return false;
         }
+        int ahead = 0;
         if (kb >= 0) {
             const PipeG& O = pipe[1 - kb];   // (the other one)
             if (pipe[kb].stage != 0 || (O.stage == 1 && kp < 0)) {
@@ -16354,8 +16355,16 @@ struct Model::Impl {
                 return false;
             }
             if (!runs_ok(sv, toks, lens, n, true, err)) return false;
+            // one conversation in both: its next rows, on the bet that every row before them is kept (verify_multi drops them else)
+            if (O.stage != 0 && n == 1 && O.runs.size() == 1 && O.runs[0].seq == sv[0]) {
+                ahead = O.runs[0].n;
+                if (seq_pos(sv[0]) + ahead + lens[0] > o.max_context) {
+                    err = "the context is full";
+                    return false;
+                }
+            }
             for (const MRun& r : O.runs)
-                for (int i = 0; i < n && O.stage != 0; ++i)
+                for (int i = 0; i < n && O.stage != 0 && ahead == 0; ++i)
                     if (r.seq == sv[i]) {
                         err = "conversation " + std::to_string(sv[i]) + " in both groups";
                         return false;
@@ -16363,12 +16372,12 @@ struct Model::Impl {
         }
         const double t0 = now_ms();
         seq_park();   // (attn_core reads each conversation's buffers from sqs)
-        const bool ok = pipe_queue(kp, kb, sv, toks, lens, n, err);
+        const bool ok = pipe_queue(kp, kb, sv, toks, lens, n, ahead, err);
         seq_unpark();
         st.layer_ms += now_ms() - t0;
         return ok;
     }
-    bool pipe_queue(int kp, int kb, const int* sv, const int* const* toks, const int* lens, int n, std::string& err) {
+    bool pipe_queue(int kp, int kb, const int* sv, const int* const* toks, const int* lens, int n, int ahead, std::string& err) {
         int b = pipe_cut, a = 0;   // the next layer of kp, of kb
         const int be = kp >= 0 ? g.nl : b, ae = kb >= 0 ? pipe_cut : 0;
         if (kp >= 0) {
@@ -16377,7 +16386,7 @@ struct Model::Impl {
                 if (!pipe_layer(kp, b++, err)) return false;
         }
         if (kb >= 0) {
-            pipe_rows(kb, sv, toks, lens, n);
+            pipe_rows(kb, sv, toks, lens, n, ahead);
             if (!pipe_first_open(kb, err)) return false;
         }
         while (a < ae || b < be) {
@@ -16390,6 +16399,49 @@ struct Model::Impl {
             if (b == be && kp >= 0 && pipe[kp].stage == 1 && !pipe_second_close(kp, err)) return false;
         }
         return true;
+    }
+    // group k's rows were ahead of their conversation and do not follow it (parked; the first card's layers only): the rings
+    // and compressors as before them.  It is before the rollback of the rows they followed
+    bool pipe_drop(int k, std::string& err) {
+        PipeG& G = pipe[k];
+        if (G.stage != 1) return true;
+        const MRun& r = G.runs[0];
+        SeqState& q = sqs[(size_t) r.seq];
+        for (int il = 0; il < pipe_cut; ++il) {
+            Layer& l = L[(size_t) il];
+            Dev& d = devs[(size_t) l.dev];
+            const size_t kk = (size_t) sq_base[(size_t) il];
+            cudaSetDevice(d.id);
+            ring_restore(q.win[kk], l.ring_bak + (size_t) (k * kWin) * win_rb(), r.p0, g.win, 0, r.n, g.hd, d.st);
+            if (l.c_snap == nullptr) continue;
+            const float* sn = l.c_snap + (size_t) (k * std::max(1, o.seqs)) * 2 * l.ratio * g.hd;
+            const size_t ns = (size_t) l.ratio * g.hd * 4;
+            CK(cudaMemcpyAsync(q.c_kv[kk], sn, ns, cudaMemcpyDeviceToDevice, d.st));
+            CK(cudaMemcpyAsync(q.c_score[kk], sn + (size_t) l.ratio * g.hd, ns, cudaMemcpyDeviceToDevice, d.st));
+        }
+        cudaSetDevice(devs[0].id);
+        CK(cudaStreamSynchronize(devs[0].st));   // (its host buffers are free again)
+        for (auto& b : G.eg)
+            if (b->live) eg_finish(*b);
+        q.toks.resize((size_t) r.p0);
+        q.ctoks.resize((size_t) r.p0);
+        G.defer.clear();
+        G.stage = 0;
+        return true;
+    }
+    // the group whose rows are ahead of conversation seq, or -1
+    int pipe_ahead(int seq) const {
+        for (int k = 0; k < 2; ++k)
+            if (two_groups && pipe[k].stage == 1 && pipe[k].runs.size() == 1 && pipe[k].runs[0].seq == seq && pipe[k].runs[0].p0 > sqs[(size_t) seq].pos - 1)
+                return k;
+        return -1;
+    }
+    bool pipe_cancel(int k, std::string& err) {
+        if (!two_groups || k < 0 || k > 1) return true;
+        seq_park();
+        const bool ok = pipe_drop(k, err);
+        seq_unpark();
+        return ok;
     }
     void pipe_reset() {
         for (Dev& d : devs) {
@@ -16519,6 +16571,11 @@ struct Model::Impl {
                 next = tok_back(hd);
             }
         }
+        const int ka = pipe_ahead(r.seq);   // (rows ahead of these: they stay when they follow what was kept)
+        if (ka >= 0 && (m < n || q.toks[(size_t) pipe[ka].runs[0].p0] != next) && !pipe_drop(ka, err)) {
+            seq_unpark();
+            return false;
+        }
         rollback_run(i, m + 1);
         bool ok = true;
         if (g.n_mtp > 0) {
@@ -16576,8 +16633,10 @@ struct Model::Impl {
                 }
         }
         q.pos = r.p0 + keep;
-        q.toks.resize((size_t) q.pos);
-        q.ctoks.resize((size_t) q.pos);
+        if (pipe_ahead(r.seq) < 0) {   // (else the rows ahead have theirs after these)
+            q.toks.resize((size_t) q.pos);
+            q.ctoks.resize((size_t) q.pos);
+        }
         q.slot_held = false;
     }
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
@@ -16840,6 +16899,7 @@ bool Model::pipe_push(int k, std::string& err) { return p_->pipe_push(k, err); }
 bool Model::pipe_push_begin(int kp, int kb, const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
     return p_->pipe_go(kp, kb, seqs, toks, lens, n, err);
 }
+bool Model::pipe_cancel(int k, std::string& err) { return p_->pipe_cancel(k, err); }
 bool Model::pipe_wait(int k, std::string& err) { return p_->pipe_wait(k, err); }
 void Model::pipe_reset() { p_->pipe_reset(); }
 void Model::reset() { p_->reset(); }
