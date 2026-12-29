@@ -336,6 +336,53 @@ struct SuffixDrafter {
     }
 } g_suffix;
 
+// Drafts from the conversation itself, tried before the drafter (STRATA_DS4_COPY=1): where the last tokens stand earlier in the
+// state, what followed them there - an answer that writes code of its prompt again.  The longest match of the whole state, the
+// newest of equals; as many drafts as tokens match, 7 at most: a short match is a weak promise.  verify() decides, so
+// the text is the model's own.  After a round that kept none of them, the drafter alone for a few rounds.
+struct CopyDrafter {
+    bool enabled = std::getenv("STRATA_DS4_COPY") != nullptr && std::atoi(std::getenv("STRATA_DS4_COPY")) != 0;
+    int min_len = 6, max_drafts = 7, rest = 0, match = 0;   // (8 rows a window: wider ones round in another order, and cost more a row)
+    bool propose(const std::vector<int32_t>& h, int tok, int room, std::vector<int>& out) {
+        out.clear();
+        match = 0;
+        if (!enabled || room <= 2) return false;
+        if (rest > 0) {
+            --rest;
+            return false;
+        }
+        const int n = (int) h.size();
+        int best = -1;
+        for (int p = n - 2; p >= min_len - 1 && match < 64; --p) {   // (h does not hold tok yet)
+            if (h[(size_t) p] != tok || h[(size_t) p - 1] != h[(size_t) n - 1]) continue;
+            int l = 2;
+            while (l < 64 && l <= p && h[(size_t) (p - l)] == h[(size_t) (n - l)]) ++l;
+            if (l > match) match = l, best = p;
+        }
+        if (match < min_len) return false;
+        const int k = std::min({max_drafts, match, room - 1, n - 1 - best});
+        for (int j = 1; j <= k; ++j) out.push_back(h[(size_t) (best + j)]);
+        return k >= 2;
+    }
+    void record(int acc) { if (acc == 0) rest = 4; }
+} g_copy;
+// (tests: DS4_TUNE_FILE names a file of "conf cum copy min_len max_drafts tag", read at every request)
+struct Tune { float conf = -1, cum = -1; } g_tune;
+static void tune_read() {
+    static const char* const f = std::getenv("DS4_TUNE_FILE");
+    if (f == nullptr) return;
+    if (std::FILE* t = std::fopen(f, "r")) {
+        int c = 0;
+        char tag[64] = "";
+        if (std::fscanf(t, "%f %f %d %d %d %63s", &g_tune.conf, &g_tune.cum, &c, &g_copy.min_len, &g_copy.max_drafts, tag) == 6) {
+            g_copy.enabled = c != 0;
+            g_copy.rest = 0;
+            g_round_tag = tag;
+        }
+        std::fclose(t);
+    }
+}
+
 // Adaptive backoff for DSpark on tight-VRAM cards (<=16 GiB): compares rolling ms/tok of speculative rounds
 // vs plain steps and backs off temporarily when drafting loses on the current workload.
 struct DsparkAdaptive {
@@ -384,6 +431,24 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
            int& accepted, std::string& err, float cum_min = -1.0f) {
     out.clear();
     offered = accepted = 0;
+    if (spec && g_copy.enabled) {
+        std::vector<int> cd;
+        const double t0 = rt_now();
+        if (g_copy.propose(m.tokens(), tok, room, cd)) {
+            int acc = 0, next = -1;
+            const double t1 = rt_now();
+            if (!m.verify(tok, cd, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            g_copy.record(acc);
+            if (g_round_log != nullptr)
+                std::fprintf(g_round_log, "%s\tcopy\t%d\t%d\t%d\tms %.3f %.3f\n", g_round_tag.c_str(), (int) cd.size(), acc, g_copy.match, t1 - t0, rt_now() - t1);
+            counter += (unsigned long long) acc + 1;
+            out.assign(cd.begin(), cd.begin() + acc);
+            out.push_back(next);
+            offered = (int) cd.size();
+            accepted = acc;
+            return true;
+        }
+    }
     const bool try_dspark = spec && room > 1 && m.draft_block() > 0 && g_dspark_adapt.should_draft();
     if (try_dspark) {
         std::vector<int> drafts;
@@ -453,6 +518,8 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     const double rt2 = rt_now();
     const unsigned long long rs2 = rt_seq();
     if (!m.step(tok, true, err)) return false;
+    if (g_round_log != nullptr && try_dspark)
+        std::fprintf(g_round_log, "%s\tplain\t%.4f\tms %.3f\n", g_round_tag.c_str(), g_round_conf.empty() ? 0.0f : g_round_conf[0], rt_now() - rt2);
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
     const double step_dt = rt_now() - rt2;
     if (!try_dspark) g_dspark_adapt.on_plain(step_dt);
@@ -647,6 +714,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::printf("READY %lld stop hold\n", (long long) m.max_context());
     std::fflush(stdout);
     std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
+    if (const char* f = std::getenv("DS4_ROUND_LOG")) g_round_log = std::fopen(f, "wb");
     Lines in;
     in.start();
     std::string line;
@@ -1931,8 +1999,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             penalties(a.r);
             int off = 0, acc = 0;
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
-            if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
+            if (!round(m, a.tok, room, try_spec, g_tune.conf >= 0 ? g_tune.conf : a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
+                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, g_tune.cum >= 0 ? g_tune.cum : a.r.cum)) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 a.finish = "cancel";
                 a.done = true;
@@ -2347,6 +2415,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 busy_io = io_read_bytes();
             }
             if (a->reading) join_read(a.get());
+            tune_read();
+            if (g_round_log != nullptr) std::fflush(g_round_log);
             acts.push_back(std::move(a));
         };
         // the loop's events (ds4_evt.hpp, Project Maya #587), run one at a time on this thread: the reader's lines, then the
