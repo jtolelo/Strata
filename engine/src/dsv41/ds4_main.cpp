@@ -1542,7 +1542,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const double t1 = now_ms();
         long long produced = 0;
         const char* finish = "length";
-        const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
+        long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         long long d_off = 0, d_acc = 0;
         bool cool = false;
         strata::ds4::sched::RunawayDetector runaway;
@@ -1603,10 +1603,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 finish = "stop";
                 break;
             }
-            if (runaway.on_token(tok, r.ids.data(), r.ids.size())) {
-                finish = "length";
-                break;
-            }
+            // (a loop: the answer ends ("length") with the tokens the state already holds, its accepted drafts written too,
+            //  so that a next prompt - these and what closes the thinking - continues it in place)
+            if (runaway.on_token(tok, r.ids.data(), r.ids.size())) limit = std::min(limit, produced + (long long) got.size());
             if (r.hold.reached(tok, produced)) {
                 finish = "hold";
                 break;
@@ -1797,11 +1796,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.done = true;
                     break;
                 }
-                if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size())) {
-                    a.finish = "length";
-                    a.done = true;
-                    break;
-                }
+                // (a loop: it ends with the tokens the state already holds, as in the one-conversation loop above)
+                if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size()))
+                    a.limit = std::min(a.limit, a.produced + (long long) a.got.size());
                 if (a.r.hold.reached(a.tok, a.produced)) {
                     a.finish = "hold";
                     a.done = true;

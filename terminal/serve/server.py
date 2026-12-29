@@ -9011,6 +9011,7 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         loop_wrap = False       # a loop closed like the budget (no effort sentence to swap)
+        guard_wrap = False      # the engine's own loop guard ended the thinking (strata-dsv41)
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -9514,6 +9515,15 @@ class Service:
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
                             prompt = prompt + seg
                             continue
+                        if (self.dsv41 and not raw and finish == "length" and not (wrap or opens or wraps) and not was_banned_step
+                                and not cancel.is_set() and not repeated and not looped and n < max_new
+                                and len(segments) > segments_before and segments[-1].get("finish") == "length"
+                                and len(prompt) + len(seg) < int(self.engine.max_context) - 1
+                                and parser.state == "reasoning" and parser.clean and not detok.pending()):
+                            # strata-dsv41 ended the answer before its limit: its loop guard (DS4_RUNAWAY_GUARD), the thinking said the
+                            # same over and over.  Close the thinking as the budget does and let the model answer, once, instead of
+                            # an empty reply
+                            wrap = guard_wrap = True
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                 and not cancel.is_set() and not repeated and not looped
                                 and parser.state != "reasoning" and not getattr(parser, "reasoning_now", False)
@@ -9654,7 +9664,10 @@ class Service:
                         force = None
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap and loop_wrap:
+                        if wrap and guard_wrap:
+                            guard_wrap = False
+                            print(f"[strata] the engine ended a thinking loop at {n} tokens: wrapping up the thinking", flush=True)
+                        elif wrap and loop_wrap:
                             loop_wrap = False
                             print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}) "
                                   "and no effort sentence to swap: wrapping up the thinking (reasoning_loop_recovery)",
