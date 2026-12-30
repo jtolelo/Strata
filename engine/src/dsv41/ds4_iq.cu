@@ -3157,8 +3157,9 @@ __global__ void __launch_bounds__(NW * 32, MIN_CTA) mv_iq1s_sub8_kernel(const Jo
     }
 }
 #if defined(STRATA_USE_HIP)
-// mv_q5k_kernel with R rows a warp for one load of the activations and one sum of them (gfx90a; NC: exactly every job's columns, W warps a
-// block, n a multiple of R).  Each row's arithmetic and its order are mv_q5k_kernel's: the same bits.
+// mv_q5k_pair_kernel with R rows a warp for one load of the activations and one sum of them (gfx90a; NC: exactly every job's columns, W warps a
+// block, n a multiple of R).  Each row's arithmetic and its order are mv_q5k_pair_kernel's: the same bits
+// (k a multiple of 1024).
 template <int NC, int R, int W>
 __global__ void __launch_bounds__(W * 32) mv_q5k_rows_kernel(const Jobs J) {
     __shared__ __align__(16) uint4 stage[W][R][4][11];
@@ -3803,7 +3804,9 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
                 if (((J.j[j].k / 256) & 3) != 0) all_mul4 = false;
             }
 #if defined(STRATA_USE_HIP)
-            if (aligned16 && q5k_rows(J, nj, max_n, max_c, s)) return;
+            // (the other widths, attn_q_b and the shared expert's down: mv_q5k_sub8_kernel adds in another order, so one kernel
+            // takes every number of columns - a token's result must not depend on how many are computed with it)
+            if (aligned16 && all_mul4 && q5k_rows(J, nj, max_n, max_c, s)) return;
 #endif
             if (aligned16 && all_mul4) {
                 const dim3 qgrid2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
