@@ -162,6 +162,22 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
     require_full_wave_mask(mask);
     const unsigned u = static_cast<unsigned>(value);
     unsigned m = 0xffffffffu;
+#if defined(STRATA_Q4_LITE) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    if (ballot_sync(mask, (value >= -256) & (value < 256)) == 0xffffffffu) {
+#pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            const unsigned bit = (u >> b) & 1u;
+            const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
+            m &= bit ? bal : ~bal;
+        }
+        return m;
+    }
+    for (int b = 0; b < 32; ++b) {
+        const unsigned bit = (u >> b) & 1u;
+        const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
+        m &= bit ? bal : ~bal;
+    }
+#else
     if (__all((value >= -256) & (value < 256))) {
 #pragma unroll
         for (int b = 0; b < 9; ++b) {
@@ -176,6 +192,7 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
         const unsigned bal = warp_ballot(static_cast<int>(bit));
         m &= bit ? bal : ~bal;
     }
+#endif
     return m;
 }
 

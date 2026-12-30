@@ -764,14 +764,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         uint64_t bytes = 0, used = 0;
         std::shared_ptr<std::vector<uint8_t>> data;   // the RAM slot's bytes (null: a file slot)
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
-        std::vector<strata::ds4::slotmeta::PicRef> pics;   // the pictures it holds
+        std::vector<strata::ds4::slotmeta::Pic> pics;   // the pictures it holds
     };
     std::vector<Slot> slots;
     // the pictures of v that start before token n, as a slot keeps them
     const auto pic_refs = [](const std::vector<Pic>& v, size_t n) {
-        std::vector<strata::ds4::slotmeta::PicRef> out;
+        std::vector<strata::ds4::slotmeta::Pic> out;
         for (const Pic& q : v)
-            if ((size_t) q.start < n) out.push_back({q.start, (uint64_t) q.len, q.hash});
+            if ((size_t) q.start < n) out.push_back({q.start, q.hash, (uint64_t) q.len});
         return out;
     };
     uint64_t slot_clock = 0, slot_seq = 0;
@@ -789,13 +789,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto meta_of = [](const std::string& bin) { return bin.substr(0, bin.size() - 4) + ".meta"; };
     const auto meta_write = [&](const std::string& path, const std::vector<int32_t>& toks, uint64_t bytes,
                                 const std::vector<int64_t>& cks,
-                                const std::vector<strata::ds4::slotmeta::PicRef>& pics) -> bool {
+                                const std::vector<strata::ds4::slotmeta::Pic>& pics) -> bool {
         return strata::ds4::slotmeta::write(path, slot_identity, toks, bytes, cks, pics);
     };
     // a .meta of this model -> its tokens and the slot's size (false: foreign, damaged or not this model's)
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
-                               std::vector<int64_t>& cks, std::vector<strata::ds4::slotmeta::PicRef>& pics) -> bool {
-        return strata::ds4::slotmeta::read(path, slot_identity, m.max_context(), toks, bytes, cks, pics);
+                               std::vector<int64_t>& cks, std::vector<strata::ds4::slotmeta::Pic>& pics) -> bool {
+        return strata::ds4::slotmeta::read(path, slot_identity, m.max_context(), toks, bytes, cks, &pics);
     };
     const auto slot_age_days = [](const std::string& p) {
         std::error_code ec;
@@ -903,7 +903,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                      "when it comes back\n", e.c_str());
             return;
         }
-        std::vector<strata::ds4::slotmeta::PicRef> refs = pic_refs(held, t.size());
+        std::vector<strata::ds4::slotmeta::Pic> refs = pic_refs(held, t.size());
         for (size_t i = slots.size(); i-- > 0;) {   // an earlier state of this conversation is superseded
             const size_t n = slots[i].tokens.size();
             if (n <= t.size() && std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()) &&
@@ -1103,7 +1103,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 uint64_t bytes;
                 std::vector<int64_t> cks;
                 fs::file_time_type t;
-                std::vector<strata::ds4::slotmeta::PicRef> pics;
+                std::vector<strata::ds4::slotmeta::Pic> pics;
             };
             std::vector<Found> found;
             size_t refused = 0;
@@ -1313,11 +1313,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // a long read although a conversation of the same start is held: one line in the log says where the prompt leaves it
         // and where that conversation goes on in the prompt - positions only, never the text
         if (r.ids.size() - from >= 4096) {
-            const std::vector<strata::ds4::slotmeta::PicRef> want = pic_refs(pics, r.ids.size());
+            const std::vector<strata::ds4::slotmeta::Pic> want = pic_refs(pics, r.ids.size());
             const std::vector<int32_t>* near = nullptr;
             size_t same_to = 0;
             const char* where = "";
-            const auto look = [&](const std::vector<int32_t>& t, const std::vector<strata::ds4::slotmeta::PicRef>* tp,
+            const auto look = [&](const std::vector<int32_t>& t, const std::vector<strata::ds4::slotmeta::Pic>* tp,
                                   const char* w) {
                 size_t n = 0;
                 while (n < t.size() && n < r.ids.size() && t[n] == r.ids[n]) ++n;
