@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -63,6 +64,20 @@ class RoleChunkAfterPrefill(unittest.TestCase):
     def test_pings_stay_comments(self):
         out = stream([("ping", None), ("ping", None), "prompt-read", ("event", Event("content", "x")), DONE])
         self.assertEqual([c for _, c in out[:2]], [None, None])
+
+    def test_a_long_wait_opens_the_stream_once(self):
+        items = [("ping", None), ("ping", None), ("ping", None), "prompt-read", ("event", Event("content", "x")), DONE]
+        with mock.patch("serve.server.STREAM_OPEN_S", 15.0), \
+                mock.patch("serve.server.time.monotonic", side_effect=[0.0, 10.0, 20.0, 30.0]):
+            out = stream(items)
+        self.assertIsNone(out[0][1])                          # 10 s: still a comment
+        self.assertEqual(out[1][1]["choices"][0]["delta"], ROLE)
+        self.assertFalse(out[1][0])                           # before the prompt was read
+        self.assertEqual([c for _, c in out[2:4]], [None, None])
+        data = [c for _, c in out if c is not None]
+        self.assertEqual(len([c for c in data if "role" in c["choices"][0]["delta"]]), 1)
+        self.assertEqual(data[1]["choices"][0]["delta"], {"content": "x"})
+        self.assertEqual(data[-1]["choices"][0]["finish_reason"], "stop")
 
     def test_empty_events_do_not_open_stream(self):
         chunks = self.check(stream([("event", Event("content", "")),

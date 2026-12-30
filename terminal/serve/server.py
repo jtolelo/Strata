@@ -766,6 +766,11 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 # it blocked once the socket buffers are full - and that thread holds the engine's turn.  A write that makes no progress
 # for this long ends the request as a disconnect (the engine is stopped, the turn given back).  0: no limit, as before.
 STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
+# A chat stream says nothing but SSE comments until the engine's first token.  A gateway that parses the stream (LiteLLM)
+# drops comments and sends its own response headers only with the first data chunk, so behind it a long queue or a long
+# prompt looks dead: a client with a header timeout gives up and sends the same prompt again.  After this many seconds
+# without a data chunk the role chunk goes out at the next keep-alive.  0: only with the first token, as before (#2391).
+STREAM_OPEN_S = _timeout_env("STRATA_STREAM_OPEN_S", 0.0) or 0.0
 # Reads that had no timeout (#1317).  A blocking read of the image encoder's pipe or of the engine's READY line that
 # never returned held the request turn for good: the engine then sat idle in its command loop, so no watchdog could
 # fire and every later request queued behind it (the "lost step" class of #481).  Generous on purpose: a cold model
@@ -10168,7 +10173,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # #2391: the role-only chunk goes out right before the first data chunk, not before the prompt is read: a client
     # that times the first data chunk (llama-benchy's TTFR / est_ppt) would otherwise see a prefill of ~0 ms.  vLLM
     # and llama.cpp send it with the engine's first output too.  The keep-alive comments are not data and go first.
+    # STREAM_OPEN_S: sent earlier when the wait is long, for a client behind a gateway that drops the comments.
     opened = False
+    began = time.monotonic()
 
     def first():
         nonlocal opened
@@ -10197,7 +10204,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
             pp = prompt_progress(svc) if want_progress else None
-            if pp is not None:
+            if pp is not None or 0 < STREAM_OPEN_S <= time.monotonic() - began:
                 yield from first()
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
         elif kind == "mcp":
