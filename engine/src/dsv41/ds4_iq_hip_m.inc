@@ -23,9 +23,17 @@ __global__ void __launch_bounds__(256) set_kernel_m(const SetArgs a) {
     __shared__ int srow[BM];
     __shared__ __align__(16) _Float16 xs[2][BM][kL];
     __shared__ __align__(16) _Float16 ws[2][NM][BN][kL];
-    const int e = blockIdx.z;
+    int e = blockIdx.z, rt = blockIdx.x;
+    if (a.tiles > 0)   // (the set's rt-th block of rows: the expert it is of, and which of that one's)
+        for (;; ++e) {
+            if (e >= a.n_exp) return;
+            const int r = a.bounds[e + 1] - a.bounds[e];
+            const int t = r <= a.skip_le || (a.skip_ge > 0 && r >= a.skip_ge) ? 0 : (r + BM - 1) / BM;
+            if (rt < t) break;
+            rt -= t;
+        }
     const int lo = a.bounds[e] - a.row0, hi_r = a.bounds[e + 1] - a.row0;
-    const int r0 = lo + blockIdx.x * BM;
+    const int r0 = lo + rt * BM;
     if (r0 >= hi_r || hi_r - lo <= a.skip_le) return;   // (uniform)
     if (a.skip_ge > 0 && hi_r - lo >= a.skip_ge) return;
     load_tab<T>(tab);
@@ -157,7 +165,9 @@ __global__ void __launch_bounds__(256) set_kernel_m(const SetArgs a) {
 
 template <int T, bool GU, int BM, int BN, int WN, int S>
 inline bool runm(const SetArgs& a, cudaStream_t s) {
-    const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) ((GU ? a.n_ff : a.n_embd) / BN), (unsigned) a.n_exp);
+    static_assert(BM == 64, "SetArgs::tiles counts blocks of 64 rows");
+    const unsigned ny = (unsigned) ((GU ? a.n_ff : a.n_embd) / BN);
+    const dim3 grid = a.tiles > 0 ? dim3((unsigned) a.tiles, ny, 1u) : dim3((unsigned) ((a.max_rows + BM - 1) / BM), ny, (unsigned) a.n_exp);
     set_kernel_m<T, GU, BM, BN, WN, S><<<grid, 256, 0, s>>>(a);
     launches().fetch_add(1, std::memory_order_relaxed);
     return cudaPeekAtLastError() == cudaSuccess;

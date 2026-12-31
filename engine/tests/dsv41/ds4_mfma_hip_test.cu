@@ -1,5 +1,6 @@
 // The matrix-core prompt tiles (hipk) against the scalar F32 tiles, for the i-quant types: the same sets, uneven rows an expert.
-// --bench / --bench-flat: their speed at a prompt chunk's rows, uneven / the same for every expert.
+// --bench / --bench-flat / --bench-skew: their speed at a prompt chunk's rows, uneven / the same for every expert / very uneven.
+// "listed": with SetArgs::tiles, only the blocks that have rows - the same bits.
 #include "ds4_iq.cuh"
 
 #include <cuda_runtime.h>
@@ -31,7 +32,7 @@ static float half_f(uint16_t h) {
 struct Kind { const char* name; int type, bytes; bool d; };   // d: the block starts with its F16 scale
 
 int main(int argc, char** argv) {
-    const bool flat = argc > 1 && std::string(argv[1]) == "--bench-flat", bench = flat || (argc > 1 && std::string(argv[1]) == "--bench");
+    const bool flat = argc > 1 && std::string(argv[1]) == "--bench-flat", skew = argc > 1 && std::string(argv[1]) == "--bench-skew", bench = flat || skew || (argc > 1 && std::string(argv[1]) == "--bench");
     constexpr int D = 4096, FF = 2304;
     const Kind kinds[] = {{"IQ1_S", iq::kIQ1_S, 50, true}, {"IQ1_M", iq::kIQ1_M, 56, false}, {"IQ2_XXS", iq::kIQ2_XXS, 66, true},
                           {"IQ2_XS", iq::kIQ2_XS, 74, true}, {"IQ2_S", iq::kIQ2_S, 82, true}};
@@ -56,12 +57,12 @@ int main(int argc, char** argv) {
                             for (int i = 0; i < 4; ++i) p[49 + 2 * i] = (uint8_t) ((p[49 + 2 * i] & 0x0f) | (((h >> (4 * i)) & 15) << 4));
                     }
         uint8_t* dw; CK(cudaMalloc(&dw, w.size())); CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
-        for (int mean : bench ? std::vector<int>{21, 43, 85, 170} : std::vector<int>{0}) {
+        for (int mean : bench ? (skew ? std::vector<int>{8, 16, 26, 31} : std::vector<int>{21, 43, 85, 170}) : std::vector<int>{0}) {
             std::vector<int> b(NE + 1, 0);
             const int fixed[9] = {21, 40, 5, 17, 64, 150, 33, 0, 129};
             int mx = 0;
             for (int e = 0; e < NE; ++e) {
-                const int r = flat ? mean : bench ? std::min(1024, (int) (mean * std::exp(0.8f * nd(rng) - 0.32f))) : fixed[e];
+                const int r = flat ? mean : bench ? std::min(1024, (int) (mean * (skew ? std::exp(1.5f * nd(rng) - 1.125f) : std::exp(0.8f * nd(rng) - 0.32f)))) : fixed[e];
                 b[e + 1] = b[e] + r; mx = std::max(mx, r);
             }
             const int R = b[NE];
@@ -79,9 +80,10 @@ int main(int argc, char** argv) {
             a.n_embd = D; a.n_ff = FF; a.limit = 10.0f; a.xf = dx; a.idx = di; a.tg = a.td = k.type;
             iq::SetArgs g = a, d = a;
             g.ldx = D; g.h = dh; g.ldo = FF; d.xh = dh0; d.ldx = FF; d.y = dy; d.ldo = D;
-            std::vector<uint16_t> h[2]; std::vector<float> y[2];
-            for (int mode = 0; mode < 2; ++mode) {
-                iq::hipk_force(mode);
+            std::vector<uint16_t> h[3]; std::vector<float> y[3];
+            for (int mode = 0; mode < 3; ++mode) {   // 2: the matrix tiles, only the blocks that have rows
+                iq::hipk_force(mode > 0);
+                g.tiles = d.tiles = mode < 2 ? 0 : iq::set_tiles64(b.data(), NE, 16, 0);   // (16: the light kernels' rows)
                 const long long l0 = iq::hipk_launches();
                 if (bench) {
                     double ms[2];
@@ -94,7 +96,7 @@ int main(int argc, char** argv) {
                     }
                     const double f = 2.0 * R * D * FF;
                     std::printf("%-8s mean rows %3d max %4d  %s  gate/up %7.2f ms %6.1f TF   down %7.2f ms %6.1f TF   both %6.1f TF\n", k.name, mean, mx,
-                                mode ? "matrix" : "scalar", ms[0], 2 * f / ms[0] / 1e9, ms[1], f / ms[1] / 1e9, 3 * f / (ms[0] + ms[1]) / 1e9);
+                                mode == 2 ? "listed" : mode ? "matrix" : "scalar", ms[0], 2 * f / ms[0] / 1e9, ms[1], f / ms[1] / 1e9, 3 * f / (ms[0] + ms[1]) / 1e9);
                     continue;
                 }
                 CK(cudaMemset(dh, 0, (size_t) R * FF * 2)); CK(cudaMemset(dy, 0, (size_t) R * D * 4));
@@ -104,7 +106,7 @@ int main(int argc, char** argv) {
                 CK(cudaDeviceSynchronize());
                 h[mode].resize((size_t) R * FF); y[mode].resize((size_t) R * D);
                 CK(cudaMemcpy(h[mode].data(), dh, h[mode].size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(y[mode].data(), dy, y[mode].size() * 4, cudaMemcpyDeviceToHost));
-                if (mode == 1 && iq::hipk_launches() - l0 != 2) { std::printf("%s: the matrix tiles were not used\n", k.name); ++bad; }
+                if (mode >= 1 && iq::hipk_launches() - l0 != 2) { std::printf("%s: the matrix tiles were not used\n", k.name); ++bad; }
             }
             if (!bench) {
                 double sh = 0, eh = 0, sy = 0, ey = 0;
@@ -115,6 +117,9 @@ int main(int argc, char** argv) {
                 std::printf("%-8s relative error: gate/up %.2e  down %.2e  (rms h %.3g, y %.3g)  %s\n", k.name, rh, ry, std::sqrt(sh / h[0].size()),
                             std::sqrt(sy / y[0].size()), ok ? "PASS" : "FAIL");
                 bad += !ok;
+                const bool same = std::memcmp(h[1].data(), h[2].data(), h[1].size() * 2) == 0 && std::memcmp(y[1].data(), y[2].data(), y[1].size() * 4) == 0;
+                std::printf("%-8s only the blocks with rows: %s\n", k.name, same ? "the same bits" : "DIFFERENT");
+                bad += !same;
             }
             for (void* p : {(void*) dx, (void*) dy, (void*) db, (void*) di, (void*) dh, (void*) dh0}) cudaFree(p);
         }

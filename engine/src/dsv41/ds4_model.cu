@@ -5995,6 +5995,14 @@ struct Model::Impl {
                         sa.max_rows = rest;
                     }
                 }
+#if defined(STRATA_USE_HIP)
+                static const bool listed = std::getenv("DS4_SET_LIST") == nullptr || std::atoi(std::getenv("DS4_SET_LIST")) != 0;
+                if (listed) {
+                    // (16: the light kernels' rows.  Finding its expert costs a block about 6%: only where a fifth of them is empty)
+                    const int t = gg::iq::set_tiles64(b + i0, j - i0, 16, sa.skip_ge);
+                    if (5 * (long long) t <= 4 * (long long) (j - i0) * ((sa.max_rows + 63) / 64)) sa.tiles = t;
+                }
+#endif
                 EkMark ek{};
                 const bool ekp = prof_chunk;
                 if (ekp) {

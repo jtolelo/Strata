@@ -97,11 +97,27 @@ struct SetArgs {
     int tg = 0, td = 0;
     int skip_le = 0;   // (the tiles) the experts of at most this many rows are left out: the light kernels took them
     int skip_ge = 0;   // (the tiles) > 0: the experts of at least this many rows are left out - the caller's GEMMs
+#if defined(STRATA_USE_HIP)
+    int tiles = 0;     // > 0: the blocks of 64 rows the set needs in all (set_tiles64): the gfx90a tiles launch just those, not
+                       // the busiest expert's number for each - real text loads the experts very unevenly
+#endif
 #if defined(STRATA_METAL)   // (only on Metal: the CUDA and HIP kernels take this struct by value, so its size is part of their ABI)
     const int* hbounds = nullptr;   // the bounds on the host: [n_exp + 1], absolute rows
     int total_rows = 0;             // the set's rows in all
 #endif
 };
+#if defined(STRATA_USE_HIP)
+/// SetArgs::tiles of the experts bounds[0 .. n_exp] (on the host), without those of `skip_le` rows or fewer (the light kernels')
+/// and, skip_ge > 0, of skip_ge or more
+inline int set_tiles64(const int* bounds, int n_exp, int skip_le, int skip_ge) {
+    int t = 0;
+    for (int e = 0; e < n_exp; ++e) {
+        const int r = bounds[e + 1] - bounds[e];
+        if (r > skip_le && (skip_ge <= 0 || r < skip_ge)) t += (r + 63) / 64;
+    }
+    return t;
+}
+#endif
 bool set_gate_up(const SetArgs& a, cudaStream_t s);
 bool set_down(const SetArgs& a, cudaStream_t s);
 /// Test hooks for the matrix-core (HIP gfx11 / gfx12) prompt tiles: hipk_force(-1 default rules, 0 scalar tiles, 1 matrix-core tiles) and the

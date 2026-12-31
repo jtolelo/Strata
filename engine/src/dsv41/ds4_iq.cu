@@ -4751,6 +4751,9 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s) {
         if (a.max_rows <= ml) return true;
         t.skip_le = ml;
     }
+#if defined(STRATA_USE_HIP)
+    if (t.skip_le != kLightRows) t.tiles = 0;   // (counted without the light kernels' experts)
+#endif
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_ff / BN), (unsigned) a.n_exp);
 #define SG_(T) launch_set<T, true>(t, grid, s)
     DS4_IQ_SWITCH(a.tg, SG_)
@@ -4778,6 +4781,9 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
         if (a.max_rows <= ml) return true;
         t.skip_le = ml;
     }
+#if defined(STRATA_USE_HIP)
+    if (t.skip_le != kLightRows) t.tiles = 0;   // (counted without the light kernels' experts)
+#endif
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_embd / BN), (unsigned) a.n_exp);
 #define SD_(T) launch_set<T, false>(t, grid, s)
     DS4_IQ_SWITCH(a.td, SD_)
